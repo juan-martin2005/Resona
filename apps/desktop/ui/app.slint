@@ -1,0 +1,1749 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { IconButton } from "components/icon_button.slint";
+import { Sidebar } from "components/sidebar.slint";
+import { TrackItem, TrackRow } from "components/track_row.slint";
+import { PlayerBar } from "components/player_bar.slint";
+import { QueueItem, QueuePanel } from "components/queue_panel.slint";
+import { NowPlayingView } from "components/now_playing_view.slint";
+import { AddToPlaylistDialog } from "components/add_to_playlist_dialog.slint";
+import { ConfirmDialog } from "components/confirm_dialog.slint";
+import { EmptyState } from "components/empty_state.slint";
+import { AddMusicDialog } from "components/add_music_dialog.slint";
+import {
+    AlbumCardItem,
+    AlbumGridRow,
+    AlbumRowItem,
+    ArtistItem,
+    ArtistRow,
+    FolderItem,
+    FolderRow,
+    PlaylistItem,
+    PlaylistRow,
+} from "components/library_views.slint";
+
+export {
+    Theme,
+    TrackItem,
+    QueueItem,
+    AlbumCardItem,
+    AlbumRowItem,
+    ArtistItem,
+    PlaylistItem,
+    FolderItem,
+}
+
+component TrackColumnHeader inherits HorizontalLayout {
+    in property <string> sort-field: "title";
+    in property <bool> sort-ascending: true;
+    in property <bool> sortable: true;
+    callback sort-by(string);
+
+    height: 28px;
+    padding-left: Theme.space-sm;
+    padding-right: Theme.space-sm;
+    spacing: Theme.space-sm;
+
+    Text {
+        width: 32px;
+        text: "#";
+        color: Theme.text-muted;
+        font-size: Theme.font-xs;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        width: 38px;
+        background: Colors.transparent;
+    }
+
+    HorizontalLayout {
+        horizontal-stretch: 3;
+        min-width: 160px;
+        preferred-width: 0px;
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            background: Colors.transparent;
+            horizontal-stretch: 0;
+
+            Text {
+                text: root.sort-field == "title" && root.sortable
+                    ? (root.sort-ascending ? @tr("TITLE ↑") : @tr("TITLE ↓"))
+                    : @tr("TITLE");
+                color: root.sort-field == "title" && root.sortable ? Theme.accent : Theme.text-muted;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+            }
+
+            if root.sortable: TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.sort-by("title"); }
+            }
+        }
+
+        Text {
+            text: "/";
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            background: Colors.transparent;
+            horizontal-stretch: 0;
+
+            Text {
+                text: root.sort-field == "artist" && root.sortable
+                    ? (root.sort-ascending ? @tr("ARTIST ↑") : @tr("ARTIST ↓"))
+                    : @tr("ARTIST");
+                color: root.sort-field == "artist" && root.sortable ? Theme.accent : Theme.text-muted;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+            }
+
+            if root.sortable: TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.sort-by("artist"); }
+            }
+        }
+    }
+
+    Rectangle {
+        horizontal-stretch: 2;
+        min-width: 120px;
+        preferred-width: 0px;
+        background: Colors.transparent;
+
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.sort-field == "album" && root.sortable
+                ? (root.sort-ascending ? @tr("ALBUM ↑") : @tr("ALBUM ↓"))
+                : @tr("ALBUM");
+            color: root.sort-field == "album" && root.sortable ? Theme.accent : Theme.text-muted;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.sortable: TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.sort-by("album"); }
+        }
+    }
+
+    Rectangle {
+        width: 56px;
+        background: Colors.transparent;
+
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.sort-field == "duration" && root.sortable
+                ? (root.sort-ascending ? @tr("TIME ↑") : @tr("TIME ↓"))
+                : @tr("TIME");
+            color: root.sort-field == "duration" && root.sortable ? Theme.accent : Theme.text-muted;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        if root.sortable: TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.sort-by("duration"); }
+        }
+    }
+
+    Rectangle {
+        width: 90px;
+        background: Colors.transparent;
+    }
+}
+
+component ThemeToggleRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> description;
+    in property <bool> checked: false;
+    callback toggled();
+
+    height: 60px;
+    border-radius: Theme.radius-md;
+    background: Theme.bg-surface-elevated;
+
+    animate background {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-md;
+        padding-right: Theme.space-md;
+        spacing: Theme.space-sm;
+
+        Image {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            image-fit: contain;
+            colorize: root.checked ? Theme.accent : Theme.text-secondary;
+
+            animate colorize {
+                duration: Theme.theme-transition;
+                easing: ease-in-out;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.label;
+                color: Theme.text-primary;
+                font-size: Theme.font-md;
+                font-weight: 600;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.description;
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            width: 46px;
+            height: 26px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-pill;
+            background: root.checked ? Theme.accent : Theme.track-bar-bg;
+
+            animate background {
+                duration: 180ms;
+                easing: ease-in-out;
+            }
+
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                y: 3px;
+                x: root.checked ? 23px : 3px;
+                border-radius: Theme.radius-pill;
+                background: root.checked ? Theme.on-accent : Theme.text-primary;
+
+                animate x, background {
+                    duration: 180ms;
+                    easing: ease-in-out;
+                }
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggled(); }
+            }
+        }
+    }
+}
+
+component LangOptionChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: Theme.radius-pill;
+    background: root.selected
+        ? Theme.accent
+        : (t.has-hover ? Theme.bg-surface-hover : Theme.bg-surface);
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : Theme.border-subtle;
+
+    animate background, border-color {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.on-accent : Theme.text-primary;
+            font-size: Theme.font-xs;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AppWindow inherits Window {
+    in property <string> active-section: "songs";
+    in property <string> section-title: @tr("Songs");
+    in property <string> section-subtitle: @tr("Sortable list with instant FTS5 search");
+
+    in property <bool> dark-mode: true;
+    in property <bool> dynamic-color: true;
+    in property <string> language-pref: "auto";
+    in property <string> app-version: "0.1.0";
+    in property <bool> now-playing-open: false;
+
+    in property <[TrackItem]> tracks;
+    in property <int> track-count: 0;
+    in property <int> library-track-count: 0;
+    in property <int> selected-track-id: -1;
+    in property <string> sort-field: "title";
+    in property <bool> sort-ascending: true;
+
+    in property <bool> in-detail-view: false;
+    in property <string> detail-title: "";
+    in property <string> detail-subtitle: "";
+    in property <[AlbumRowItem]> album-rows;
+    in property <[ArtistItem]> artists;
+    in property <[PlaylistItem]> playlists;
+    in property <int> active-playlist-id: -1;
+    in-out property <string> new-playlist-name: "";
+    in property <bool> playlist-picker-open: false;
+    in property <string> playlist-picker-track-title: "";
+    in property <string> playlist-picker-track-artist: "";
+    in-out property <string> playlist-picker-new-name: "";
+    in property <bool> confirm-dialog-open: false;
+    in property <string> confirm-dialog-title: "";
+    in property <string> confirm-dialog-message: "";
+    in property <string> confirm-dialog-confirm-label: "";
+    in-out property <bool> add-music-dialog-open: false;
+    in property <[FolderItem]> folders;
+
+    in property <bool> queue-open: false;
+    in property <[QueueItem]> queue-items;
+
+    in property <string> error-message: "";
+    in-out property <string> search-query: "";
+    in property <bool> is-scanning: false;
+    in property <float> scan-progress: 0.0;
+    in property <string> scan-status: "";
+
+    in property <string> current-title: @tr("Not playing");
+    in property <string> current-artist: @tr("Select a track");
+    in property <string> current-album: "";
+    in property <bool> has-current-cover: false;
+    in property <image> current-cover;
+    in property <bool> has-hi-res-cover: false;
+    in property <image> hi-res-cover;
+    in property <bool> has-active-track: false;
+    in property <bool> current-is-favorite: false;
+    in property <bool> is-playing: false;
+    in property <bool> shuffle-enabled: false;
+    in property <int> repeat-mode: 0;
+    in property <bool> is-muted: false;
+    in property <float> progress: 0.0;
+    in property <string> elapsed-text: "0:00";
+    in property <string> duration-text: "0:00";
+    in property <float> volume: 0.75;
+
+    callback section-selected(string);
+    callback add-folder-clicked();
+    callback clear-library-clicked();
+    callback folder-selected(string);
+    callback rescan-folder(string);
+    callback remove-folder(string);
+    callback search-changed(string);
+    callback sort-by(string);
+    callback drain-thumbnails();
+    callback open-file-clicked();
+    callback local-file-selected(string);
+    callback dismiss-error();
+
+    callback album-selected(string);
+    callback artist-selected(string);
+    callback back-from-detail();
+    callback play-current-list();
+
+    callback create-playlist(string);
+    callback delete-playlist(int);
+    callback select-playlist(int);
+    callback add-track-to-playlist(int);
+    callback remove-track-from-playlist(int);
+    callback playlist-picker-create(string);
+    callback playlist-picker-select(int);
+    callback playlist-picker-close();
+    callback confirm-dialog-accepted();
+    callback confirm-dialog-cancelled();
+
+    callback track-clicked(int);
+    callback track-double-clicked(int);
+    callback toggle-track-favorite(int);
+    callback toggle-current-favorite();
+    callback play-next-track(int);
+    callback track-ended-received();
+
+    callback queue-jump(int);
+    callback queue-move-up(int);
+    callback queue-move-down(int);
+    callback queue-remove(int);
+    callback queue-clear();
+
+    callback toggle-play();
+    callback previous-track();
+    callback next-track();
+    callback toggle-shuffle();
+    callback toggle-repeat();
+    callback toggle-mute();
+    callback seek-preview(float);
+    callback seek-requested(float);
+    callback seek-cancelled();
+    callback volume-changed(float);
+    callback volume-step(float);
+    callback toggle-queue();
+    callback toggle-now-playing();
+    callback toggle-dark-mode();
+    callback toggle-dynamic-color();
+    callback language-selected(string);
+    callback drain-theme-updates();
+    callback sync-queue-ui();
+    callback os-media-play();
+    callback os-media-pause();
+    callback os-media-stop();
+    callback os-media-seek-ms(int);
+    callback playback-state-synced(int);
+
+    title: "Resona";
+    icon: Icons.app-icon;
+    min-width: 920px;
+    min-height: 580px;
+    preferred-width: 1260px;
+    preferred-height: 780px;
+    background: Theme.bg-base;
+    forward-focus: root-focus;
+
+    animate background {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    root-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: true;
+
+        KeyBinding {
+            keys: @keys(Space);
+            activated => { root.toggle-play(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + LeftArrow);
+            activated => { root.previous-track(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + RightArrow);
+            activated => { root.next-track(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + UpArrow);
+            activated => { root.volume-step(0.05); }
+        }
+        KeyBinding {
+            keys: @keys(Control + DownArrow);
+            activated => { root.volume-step(-0.05); }
+        }
+        KeyBinding {
+            keys: @keys(Control + S);
+            activated => { root.toggle-shuffle(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + R);
+            activated => { root.toggle-repeat(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + M);
+            activated => { root.toggle-mute(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + Q);
+            activated => { root.toggle-queue(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + E);
+            activated => { root.toggle-now-playing(); }
+        }
+        KeyBinding {
+            keys: @keys(Escape);
+            activated => {
+                if root.confirm-dialog-open {
+                    root.confirm-dialog-cancelled();
+                } else if root.add-music-dialog-open {
+                    root.add-music-dialog-open = false;
+                } else if root.playlist-picker-open {
+                    root.playlist-picker-close();
+                } else if root.now-playing-open {
+                    root.toggle-now-playing();
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding: Theme.space-sm;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: Theme.space-sm;
+
+                Sidebar {
+                    active-section: root.active-section;
+                    track-count: root.library-track-count;
+                    section-selected(id) => {
+                        root.section-selected(id);
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Colors.transparent;
+
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        visible: !root.now-playing-open;
+                        background: Theme.bg-surface;
+                        border-radius: Theme.radius-lg;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+
+                        animate background, border-color {
+                            duration: Theme.theme-transition;
+                            easing: ease-in-out;
+                        }
+
+                        VerticalLayout {
+                            padding: Theme.space-lg;
+                            spacing: Theme.space-sm;
+
+                            // Encabezado principal
+                            HorizontalLayout {
+                                spacing: Theme.space-sm;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    preferred-width: 0px;
+                                    spacing: 3px;
+
+                                    Text {
+                                        text: root.section-title;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-xl;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: root.section-subtitle;
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.font-sm;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            // Aviso descartable de error
+                            if root.error-message != "": Rectangle {
+                                height: 36px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.error-bg;
+                                border-width: 1px;
+                                border-color: Theme.error-border;
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-md;
+                                    padding-right: Theme.space-xs;
+                                    spacing: Theme.space-sm;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.error-message;
+                                        color: Theme.error-text;
+                                        font-size: Theme.font-sm;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    IconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 26px;
+                                        icon-size: 14px;
+                                        icon: Icons.x;
+                                        danger: true;
+                                        clicked => { root.dismiss-error(); }
+                                    }
+                                }
+                            }
+
+                            // Indicador compacto de escaneo en segundo plano
+                            if root.is-scanning || root.scan-status != "": Rectangle {
+                                height: root.is-scanning ? 34px : 24px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.accent-soft;
+
+                                VerticalLayout {
+                                    padding-left: Theme.space-sm;
+                                    padding-right: Theme.space-sm;
+                                    padding-top: 4px;
+                                    padding-bottom: 4px;
+                                    spacing: 4px;
+                                    alignment: center;
+
+                                    Text {
+                                        text: root.scan-status;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-xs;
+                                        overflow: elide;
+                                    }
+
+                                    if root.is-scanning: Rectangle {
+                                        height: 3px;
+                                        border-radius: Theme.radius-pill;
+                                        background: Theme.track-bar-bg;
+                                        clip: true;
+
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            height: 100%;
+                                            width: parent.width * max(0.0, min(1.0, root.scan-progress));
+                                            border-radius: Theme.radius-pill;
+                                            background: Theme.accent;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Vista: Inicio / Canciones
+                            if root.active-section == "home" || root.active-section == "songs": VerticalLayout {
+                                vertical-stretch: 1;
+                                spacing: Theme.space-xs;
+
+                                Rectangle {
+                                    height: 38px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.bg-surface-elevated;
+                                    border-width: 1px;
+                                    border-color: search-input.has-focus ? Theme.accent : Theme.border-subtle;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-sm;
+                                        padding-right: Theme.space-xs;
+                                        spacing: Theme.space-xs;
+
+                                        Image {
+                                            width: 16px;
+                                            height: 16px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: Icons.search;
+                                            image-fit: contain;
+                                            colorize: search-input.has-focus ? Theme.accent : Theme.text-muted;
+
+                                            animate colorize {
+                                                duration: Theme.theme-transition;
+                                                easing: ease-in-out;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            background: Colors.transparent;
+                                            clip: true;
+
+                                            if root.search-query == "": Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: @tr("Search by title, artist, or album...");
+                                                color: Theme.text-muted;
+                                                font-size: Theme.font-sm;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            search-input := TextInput {
+                                                width: 100%;
+                                                height: 100%;
+                                                text <=> root.search-query;
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-sm;
+                                                single-line: true;
+                                                vertical-alignment: center;
+
+                                                edited => {
+                                                    root.search-changed(self.text);
+                                                }
+                                            }
+                                        }
+
+                                        if root.search-query != "": IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 26px;
+                                            icon-size: 14px;
+                                            icon: Icons.x;
+                                            clicked => {
+                                                root.search-query = "";
+                                                root.search-changed("");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                TrackColumnHeader {
+                                    sort-field: root.sort-field;
+                                    sort-ascending: root.sort-ascending;
+                                    sortable: root.search-query == "";
+                                    sort-by(field) => { root.sort-by(field); }
+                                }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    background: Colors.transparent;
+                                    clip: true;
+
+                                    ListView {
+                                        width: 100%;
+                                        height: 100%;
+
+                                        for item in root.tracks: TrackRow {
+                                            track: item;
+                                            selected: item.id == root.selected-track-id;
+                                            is-playing: root.is-playing;
+                                            row-clicked(id) => { root.track-clicked(id); }
+                                            row-double-clicked(id) => { root.track-double-clicked(id); }
+                                            favorite-clicked(id) => { root.toggle-track-favorite(id); }
+                                            play-next-clicked(id) => { root.play-next-track(id); }
+                                            secondary-action-clicked(id) => { root.add-track-to-playlist(id); }
+                                        }
+                                    }
+
+                                    if root.tracks.length == 0 && root.search-query != "": EmptyState {
+                                        width: 100%;
+                                        height: 100%;
+                                        icon: Icons.search;
+                                        title: @tr("No matching tracks");
+                                        description: @tr("Try a different search term or clear the filter to view your full library.");
+                                    }
+
+                                    if root.tracks.length == 0 && root.search-query == "": EmptyState {
+                                        width: 100%;
+                                        height: 100%;
+                                        icon: Icons.music;
+                                        title: @tr("No music added yet");
+                                        description: @tr("Click \"Add music\" below or go to Settings to index a folder or open an audio file.");
+                                        action-label: @tr("Add music");
+                                        action-icon: Icons.folder-plus;
+                                        has-action-icon: true;
+                                        action-clicked => { root.add-music-dialog-open = true; }
+                                    }
+                                }
+                            }
+
+                            // Vista: Álbumes (cuadrícula + detalle)
+                            if root.active-section == "albums": VerticalLayout {
+                                vertical-stretch: 1;
+                                spacing: Theme.space-xs;
+
+                                if !root.in-detail-view: Rectangle {
+                                    vertical-stretch: 1;
+                                    background: Colors.transparent;
+                                    clip: true;
+
+                                    ListView {
+                                        width: 100%;
+                                        height: 100%;
+
+                                        for item in root.album-rows: AlbumGridRow {
+                                            album-row: item;
+                                            album-selected(key) => { root.album-selected(key); }
+                                        }
+                                    }
+
+                                    if root.album-rows.length == 0: EmptyState {
+                                        width: 100%;
+                                        height: 100%;
+                                        icon: Icons.disc-3;
+                                        title: @tr("No albums yet");
+                                        description: @tr("Click \"Add music\" below or go to Settings to add a folder and group your tracks by album.");
+                                        action-label: @tr("Add music");
+                                        action-icon: Icons.folder-plus;
+                                        has-action-icon: true;
+                                        action-clicked => { root.add-music-dialog-open = true; }
+                                    }
+                                }
+
+                                if root.in-detail-view: VerticalLayout {
+                                    vertical-stretch: 1;
+                                    spacing: Theme.space-xs;
+
+                                    HorizontalLayout {
+                                        height: 34px;
+                                        spacing: Theme.space-sm;
+
+                                        Rectangle {
+                                            border-radius: Theme.radius-sm;
+                                            background: back-alb-touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface-elevated;
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: @tr("← Albums");
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-sm;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            back-alb-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.back-from-detail(); }
+                                            }
+                                        }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            preferred-width: 0px;
+                                            text: root.detail-title + " — " + root.detail-subtitle;
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-md;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        Rectangle {
+                                            border-radius: Theme.radius-pill;
+                                            background: play-alb-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 14px;
+                                                spacing: 6px;
+
+                                                Image {
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    source: Icons.play;
+                                                    image-fit: contain;
+                                                    colorize: Theme.on-accent;
+                                                }
+
+                                                Text {
+                                                    text: @tr("Play");
+                                                    color: Theme.on-accent;
+                                                    font-size: Theme.font-sm;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            play-alb-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.play-current-list(); }
+                                            }
+                                        }
+                                    }
+
+                                    TrackColumnHeader {
+                                        sortable: false;
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                        background: Colors.transparent;
+                                        clip: true;
+
+                                        ListView {
+                                            width: 100%;
+                                            height: 100%;
+
+                                            for item in root.tracks: TrackRow {
+                                                track: item;
+                                                selected: item.id == root.selected-track-id;
+                                                is-playing: root.is-playing;
+                                                row-clicked(id) => { root.track-clicked(id); }
+                                                row-double-clicked(id) => { root.track-double-clicked(id); }
+                                                favorite-clicked(id) => { root.toggle-track-favorite(id); }
+                                                play-next-clicked(id) => { root.play-next-track(id); }
+                                                secondary-action-clicked(id) => { root.add-track-to-playlist(id); }
+                                            }
+                                        }
+
+                                        if root.tracks.length == 0: EmptyState {
+                                            width: 100%;
+                                            height: 100%;
+                                            icon: Icons.music;
+                                            title: @tr("No tracks in this view");
+                                            description: @tr("No tracks were found for this selection. Return to the previous list or rescan your folders in Settings.");
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Vista: Artistas (lista + detalle)
+                            if root.active-section == "artists": VerticalLayout {
+                                vertical-stretch: 1;
+                                spacing: Theme.space-xs;
+
+                                if !root.in-detail-view: Rectangle {
+                                    vertical-stretch: 1;
+                                    background: Colors.transparent;
+                                    clip: true;
+
+                                    ListView {
+                                        width: 100%;
+                                        height: 100%;
+
+                                        for artist in root.artists: ArtistRow {
+                                            artist: artist;
+                                            artist-selected(key) => { root.artist-selected(key); }
+                                        }
+                                    }
+
+                                    if root.artists.length == 0: EmptyState {
+                                        width: 100%;
+                                        height: 100%;
+                                        icon: Icons.user;
+                                        title: @tr("No artists yet");
+                                        description: @tr("Click \"Add music\" below or go to Settings to add a folder and organize your library by artist.");
+                                        action-label: @tr("Add music");
+                                        action-icon: Icons.folder-plus;
+                                        has-action-icon: true;
+                                        action-clicked => { root.add-music-dialog-open = true; }
+                                    }
+                                }
+
+                                if root.in-detail-view: VerticalLayout {
+                                    vertical-stretch: 1;
+                                    spacing: Theme.space-xs;
+
+                                    HorizontalLayout {
+                                        height: 34px;
+                                        spacing: Theme.space-sm;
+
+                                        Rectangle {
+                                            border-radius: Theme.radius-sm;
+                                            background: back-art-touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface-elevated;
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: @tr("← Artists");
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-sm;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            back-art-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.back-from-detail(); }
+                                            }
+                                        }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            preferred-width: 0px;
+                                            text: root.detail-title + " — " + root.detail-subtitle;
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-md;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        Rectangle {
+                                            border-radius: Theme.radius-pill;
+                                            background: play-art-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 14px;
+                                                spacing: 6px;
+
+                                                Image {
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    source: Icons.play;
+                                                    image-fit: contain;
+                                                    colorize: Theme.on-accent;
+                                                }
+
+                                                Text {
+                                                    text: @tr("Play");
+                                                    color: Theme.on-accent;
+                                                    font-size: Theme.font-sm;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            play-art-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.play-current-list(); }
+                                            }
+                                        }
+                                    }
+
+                                    TrackColumnHeader {
+                                        sortable: false;
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                        background: Colors.transparent;
+                                        clip: true;
+
+                                        ListView {
+                                            width: 100%;
+                                            height: 100%;
+
+                                            for item in root.tracks: TrackRow {
+                                                track: item;
+                                                selected: item.id == root.selected-track-id;
+                                                is-playing: root.is-playing;
+                                                row-clicked(id) => { root.track-clicked(id); }
+                                                row-double-clicked(id) => { root.track-double-clicked(id); }
+                                                favorite-clicked(id) => { root.toggle-track-favorite(id); }
+                                                play-next-clicked(id) => { root.play-next-track(id); }
+                                                secondary-action-clicked(id) => { root.add-track-to-playlist(id); }
+                                            }
+                                        }
+
+                                        if root.tracks.length == 0: EmptyState {
+                                            width: 100%;
+                                            height: 100%;
+                                            icon: Icons.music;
+                                            title: @tr("No tracks in this view");
+                                            description: @tr("No tracks were found for this selection. Return to the previous list or rescan your folders in Settings.");
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Vista: Playlists locales
+                            if root.active-section == "playlists": HorizontalLayout {
+                                vertical-stretch: 1;
+                                spacing: Theme.space-md;
+
+                                VerticalLayout {
+                                    width: 240px;
+                                    spacing: Theme.space-xs;
+
+                                    HorizontalLayout {
+                                        height: 34px;
+                                        spacing: 6px;
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.bg-surface-elevated;
+                                            border-width: 1px;
+                                            border-color: pl-input.has-focus ? Theme.accent : Theme.border-subtle;
+                                            clip: true;
+
+                                            if root.new-playlist-name == "": Text {
+                                                x: 8px;
+                                                width: parent.width - 16px;
+                                                height: 100%;
+                                                text: @tr("New playlist...");
+                                                color: Theme.text-muted;
+                                                font-size: Theme.font-xs;
+                                                vertical-alignment: center;
+                                            }
+
+                                            pl-input := TextInput {
+                                                x: 8px;
+                                                width: parent.width - 16px;
+                                                height: 100%;
+                                                text <=> root.new-playlist-name;
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-xs;
+                                                single-line: true;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 34px;
+                                            border-radius: Theme.radius-sm;
+                                            background: add-pl-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                            Text {
+                                                text: "+";
+                                                color: Theme.on-accent;
+                                                font-size: Theme.font-md;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+
+                                            add-pl-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.create-playlist(root.new-playlist-name);
+                                                    root.new-playlist-name = "";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    ListView {
+                                        vertical-stretch: 1;
+
+                                        for pl in root.playlists: PlaylistRow {
+                                            playlist: pl;
+                                            active: pl.id == root.active-playlist-id;
+                                            selected(id) => { root.select-playlist(id); }
+                                            deleted(id) => { root.delete-playlist(id); }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    preferred-width: 0px;
+                                    spacing: Theme.space-xs;
+
+                                    if root.active-playlist-id < 0: Text {
+                                        vertical-stretch: 1;
+                                        text: @tr("Create or select a playlist on the left.\nIn Songs, use the menu button to add tracks.");
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-sm;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.active-playlist-id >= 0: VerticalLayout {
+                                        vertical-stretch: 1;
+                                        spacing: Theme.space-xs;
+
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: Theme.space-sm;
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: root.detail-title;
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-md;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            Rectangle {
+                                                border-radius: Theme.radius-pill;
+                                                background: play-pl-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                                HorizontalLayout {
+                                                    padding-left: 12px;
+                                                    padding-right: 14px;
+                                                    spacing: 6px;
+
+                                                    Image {
+                                                        width: 13px;
+                                                        height: 13px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        source: Icons.play;
+                                                        image-fit: contain;
+                                                        colorize: Theme.on-accent;
+                                                    }
+
+                                                    Text {
+                                                        text: @tr("Play");
+                                                        color: Theme.on-accent;
+                                                        font-size: Theme.font-xs;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                play-pl-touch := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.play-current-list(); }
+                                                }
+                                            }
+                                        }
+
+                                        TrackColumnHeader {
+                                            sortable: false;
+                                        }
+
+                                        Rectangle {
+                                            height: 1px;
+                                            background: Theme.border-subtle;
+                                        }
+
+                                        Rectangle {
+                                            vertical-stretch: 1;
+                                            background: Colors.transparent;
+                                            clip: true;
+
+                                            ListView {
+                                                width: 100%;
+                                                height: 100%;
+
+                                                for item in root.tracks: TrackRow {
+                                                    track: item;
+                                                    selected: item.id == root.selected-track-id;
+                                                    is-playing: root.is-playing;
+                                                    show-remove-from-playlist: true;
+                                                    row-clicked(id) => { root.track-clicked(id); }
+                                                    row-double-clicked(id) => { root.track-double-clicked(id); }
+                                                    favorite-clicked(id) => { root.toggle-track-favorite(id); }
+                                                    play-next-clicked(id) => { root.play-next-track(id); }
+                                                    secondary-action-clicked(id) => { root.remove-track-from-playlist(id); }
+                                                }
+                                            }
+
+                                            if root.tracks.length == 0 && root.active-playlist-id == 0: EmptyState {
+                                                width: 100%;
+                                                height: 100%;
+                                                icon: Icons.heart;
+                                                title: @tr("No favorite tracks yet");
+                                                description: @tr("Mark tracks with the heart icon from Songs, Albums, Artists, or the player bar to add them here.");
+                                                action-label: @tr("Go to Songs");
+                                                action-icon: Icons.music;
+                                                has-action-icon: true;
+                                                action-clicked => { root.section-selected("songs"); }
+                                            }
+
+                                            if root.tracks.length == 0 && root.active-playlist-id > 0: EmptyState {
+                                                width: 100%;
+                                                height: 100%;
+                                                icon: Icons.list-music;
+                                                title: @tr("This playlist is empty");
+                                                description: @tr("Go to Songs, Albums, or Artists and click the menu button next to a track's duration to add it to this playlist.");
+                                                action-label: @tr("Go to Songs");
+                                                action-icon: Icons.music;
+                                                has-action-icon: true;
+                                                action-clicked => { root.section-selected("songs"); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Vista: Ajustes (apariencia + idioma + carpetas + acerca de)
+                            if root.active-section == "settings": Flickable {
+                                vertical-stretch: 1;
+                                interactive: true;
+
+                                VerticalLayout {
+                                    width: parent.width;
+                                    spacing: Theme.space-sm;
+
+                                    Text {
+                                        text: @tr("Appearance");
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-md;
+                                        font-weight: 600;
+                                    }
+
+                                    ThemeToggleRow {
+                                        icon: root.dark-mode ? Icons.moon : Icons.sun;
+                                        label: root.dark-mode ? @tr("Dark mode") : @tr("Light mode");
+                                        description: @tr("Switch between Resona's dark and light palettes");
+                                        checked: root.dark-mode;
+                                        toggled => { root.toggle-dark-mode(); }
+                                    }
+
+                                    ThemeToggleRow {
+                                        icon: Icons.disc-3;
+                                        label: @tr("Dynamic color from album art");
+                                        description: @tr("Extract a Material tonal palette from the current album");
+                                        checked: root.dynamic-color;
+                                        toggled => { root.toggle-dynamic-color(); }
+                                    }
+
+                                    Rectangle {
+                                        height: 60px;
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.bg-surface-elevated;
+
+                                        animate background {
+                                            duration: Theme.theme-transition;
+                                            easing: ease-in-out;
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-md;
+                                            padding-right: Theme.space-md;
+                                            spacing: Theme.space-sm;
+
+                                            Image {
+                                                width: 18px;
+                                                height: 18px;
+                                                y: (parent.height - self.height) / 2;
+                                                source: Icons.globe;
+                                                image-fit: contain;
+                                                colorize: Theme.accent;
+
+                                                animate colorize {
+                                                    duration: Theme.theme-transition;
+                                                    easing: ease-in-out;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 0px;
+                                                alignment: center;
+                                                spacing: 2px;
+
+                                                Text {
+                                                    text: @tr("Language");
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-md;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: left;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: @tr("Changes apply immediately across the interface");
+                                                    color: Theme.text-secondary;
+                                                    font-size: Theme.font-xs;
+                                                    horizontal-alignment: left;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: end;
+
+                                                LangOptionChip {
+                                                    y: (parent.height - self.height) / 2;
+                                                    label: @tr("Auto");
+                                                    selected: root.language-pref == "auto";
+                                                    clicked => { root.language-selected("auto"); }
+                                                }
+
+                                                LangOptionChip {
+                                                    y: (parent.height - self.height) / 2;
+                                                    label: "English";
+                                                    selected: root.language-pref == "en";
+                                                    clicked => { root.language-selected("en"); }
+                                                }
+
+                                                LangOptionChip {
+                                                    y: (parent.height - self.height) / 2;
+                                                    label: "Español";
+                                                    selected: root.language-pref == "es";
+                                                    clicked => { root.language-selected("es"); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: Theme.space-xs;
+
+                                        Text {
+                                            text: @tr("Library folders");
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-md;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+
+                                        IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 24px;
+                                            icon-size: 16px;
+                                            icon: Icons.circle-question-mark;
+                                            tooltip: @tr("Scans your folders for audio metadata and cover art,\nkeeping your library synced without modifying files.");
+                                            tooltip-align-left: true;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            background: Colors.transparent;
+                                        }
+
+                                        if root.folders.length > 0 || root.library-track-count > 0: Rectangle {
+                                            height: 28px;
+                                            border-radius: Theme.radius-sm;
+                                            background: clear-lib-touch.has-hover ? Theme.error-bg : Theme.bg-surface-elevated;
+                                            border-width: 1px;
+                                            border-color: clear-lib-touch.has-hover ? Theme.error-border : Theme.border-subtle;
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+
+                                                Text {
+                                                    text: @tr("Clear library");
+                                                    color: clear-lib-touch.has-hover ? Theme.error-text : Theme.text-secondary;
+                                                    font-size: Theme.font-xs;
+                                                    font-weight: 500;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            clear-lib-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.clear-library-clicked(); }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 60px;
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.bg-surface-elevated;
+
+                                        animate background {
+                                            duration: Theme.theme-transition;
+                                            easing: ease-in-out;
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-md;
+                                            padding-right: Theme.space-md;
+                                            spacing: Theme.space-sm;
+
+                                            Image {
+                                                width: 18px;
+                                                height: 18px;
+                                                y: (parent.height - self.height) / 2;
+                                                source: Icons.folder-plus;
+                                                image-fit: contain;
+                                                colorize: Theme.accent;
+
+                                                animate colorize {
+                                                    duration: Theme.theme-transition;
+                                                    easing: ease-in-out;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 0px;
+                                                alignment: center;
+                                                spacing: 2px;
+
+                                                Text {
+                                                    text: @tr("Index music");
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-md;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: left;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: @tr("Add a folder to your library or open a single audio file");
+                                                    color: Theme.text-secondary;
+                                                    font-size: Theme.font-xs;
+                                                    horizontal-alignment: left;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                height: 32px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: Theme.radius-pill;
+                                                background: cfg-add-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                                animate background {
+                                                    duration: Theme.theme-transition;
+                                                    easing: ease-in-out;
+                                                }
+
+                                                HorizontalLayout {
+                                                    padding-left: 12px;
+                                                    padding-right: 14px;
+                                                    spacing: 6px;
+
+                                                    Image {
+                                                        width: 15px;
+                                                        height: 15px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        source: Icons.folder-plus;
+                                                        image-fit: contain;
+                                                        colorize: Theme.on-accent;
+                                                    }
+
+                                                    Text {
+                                                        text: @tr("Add music");
+                                                        color: Theme.on-accent;
+                                                        font-size: Theme.font-sm;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                cfg-add-touch := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.add-music-dialog-open = true; }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.folders.length == 0: Text {
+                                        text: @tr("No folders added yet. Click \"Add music\" above to index a folder.");
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-sm;
+                                        wrap: word-wrap;
+                                    }
+
+                                    for folder in root.folders: FolderRow {
+                                        folder: folder;
+                                        rescan(path) => { root.rescan-folder(path); }
+                                        remove(path) => { root.remove-folder(path); }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+
+                                    Text {
+                                        text: @tr("About");
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-md;
+                                        font-weight: 600;
+                                    }
+
+                                    Rectangle {
+                                        height: 76px;
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.bg-surface-elevated;
+
+                                        animate background {
+                                            duration: Theme.theme-transition;
+                                            easing: ease-in-out;
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-md;
+                                            padding-right: Theme.space-md;
+                                            spacing: Theme.space-md;
+
+                                            Image {
+                                                width: 48px;
+                                                height: 48px;
+                                                y: (parent.height - self.height) / 2;
+                                                source: Icons.logo;
+                                                image-fit: contain;
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+
+                                                Text {
+                                                    text: @tr("Resona v{}", root.app-version);
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-md;
+                                                    font-weight: 700;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: @tr("License: GPL-3.0-or-later");
+                                                    color: Theme.text-secondary;
+                                                    font-size: Theme.font-xs;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: @tr("Icons by Lucide (ISC License) · Built with Rust & Slint");
+                                                    color: Theme.text-muted;
+                                                    font-size: Theme.font-xs;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    NowPlayingView {
+                        width: 100%;
+                        height: 100%;
+                        visible: root.now-playing-open;
+                        current-title: root.current-title;
+                        current-artist: root.current-artist;
+                        current-album: root.current-album;
+                        has-cover: root.has-hi-res-cover || root.has-current-cover;
+                        cover: root.has-hi-res-cover ? root.hi-res-cover : root.current-cover;
+                        has-active-track: root.has-active-track;
+                        current-is-favorite: root.current-is-favorite;
+                        is-playing: root.is-playing;
+                        shuffle-enabled: root.shuffle-enabled;
+                        repeat-mode: root.repeat-mode;
+                        progress: root.progress;
+                        elapsed-text: root.elapsed-text;
+                        duration-text: root.duration-text;
+
+                        close-clicked => { root.toggle-now-playing(); }
+                        toggle-queue => { root.toggle-queue(); }
+                        toggle-favorite => { root.toggle-current-favorite(); }
+                        toggle-play => { root.toggle-play(); }
+                        previous-track => { root.previous-track(); }
+                        next-track => { root.next-track(); }
+                        toggle-shuffle => { root.toggle-shuffle(); }
+                        toggle-repeat => { root.toggle-repeat(); }
+                        seek-preview(val) => { root.seek-preview(val); }
+                        seek-requested(val) => { root.seek-requested(val); }
+                        seek-cancelled => { root.seek-cancelled(); }
+                    }
+                }
+
+                QueuePanel {
+                    is-open: root.queue-open;
+                    items: root.queue-items;
+                    jump-to(idx) => { root.queue-jump(idx); }
+                    move-up(idx) => { root.queue-move-up(idx); }
+                    move-down(idx) => { root.queue-move-down(idx); }
+                    remove-item(idx) => { root.queue-remove(idx); }
+                    clear-queue => { root.queue-clear(); }
+                    close-clicked => { root.toggle-queue(); }
+                }
+            }
+
+            // Barra inferior fija de reproducción
+            PlayerBar {
+                current-title: root.current-title;
+                current-artist: root.current-artist;
+                has-current-cover: root.has-current-cover;
+                current-cover: root.current-cover;
+                has-active-track: root.has-active-track;
+                current-is-favorite: root.current-is-favorite;
+                is-playing: root.is-playing;
+                shuffle-enabled: root.shuffle-enabled;
+                repeat-mode: root.repeat-mode;
+                queue-open: root.queue-open;
+                now-playing-open: root.now-playing-open;
+                is-muted: root.is-muted;
+                progress: root.progress;
+                elapsed-text: root.elapsed-text;
+                duration-text: root.duration-text;
+                volume: root.volume;
+
+                toggle-play => { root.toggle-play(); }
+                previous-track => { root.previous-track(); }
+                next-track => { root.next-track(); }
+                toggle-shuffle => { root.toggle-shuffle(); }
+                toggle-repeat => { root.toggle-repeat(); }
+                toggle-mute => { root.toggle-mute(); }
+                toggle-favorite => { root.toggle-current-favorite(); }
+                seek-preview(val) => { root.seek-preview(val); }
+                seek-requested(val) => { root.seek-requested(val); }
+                seek-cancelled => { root.seek-cancelled(); }
+                volume-changed(val) => { root.volume-changed(val); }
+                toggle-queue => { root.toggle-queue(); }
+                toggle-now-playing => { root.toggle-now-playing(); }
+            }
+        }
+
+        AddToPlaylistDialog {
+            width: 100%;
+            height: 100%;
+            is-open: root.playlist-picker-open;
+            track-title: root.playlist-picker-track-title;
+            track-artist: root.playlist-picker-track-artist;
+            playlists: root.playlists;
+            new-playlist-name <=> root.playlist-picker-new-name;
+            create-playlist(name) => { root.playlist-picker-create(name); }
+            playlist-chosen(id) => { root.playlist-picker-select(id); }
+            closed => { root.playlist-picker-close(); }
+        }
+
+        ConfirmDialog {
+            width: 100%;
+            height: 100%;
+            is-open: root.confirm-dialog-open;
+            title: root.confirm-dialog-title;
+            message: root.confirm-dialog-message;
+            confirm-label: root.confirm-dialog-confirm-label;
+            cancel-label: @tr("Cancel");
+            confirmed => { root.confirm-dialog-accepted(); }
+            cancelled => { root.confirm-dialog-cancelled(); }
+        }
+
+        AddMusicDialog {
+            width: 100%;
+            height: 100%;
+            is-open: root.add-music-dialog-open;
+            pick-folder => {
+                root.add-music-dialog-open = false;
+                root.add-folder-clicked();
+            }
+            pick-file => {
+                root.add-music-dialog-open = false;
+                root.open-file-clicked();
+            }
+            closed => {
+                root.add-music-dialog-open = false;
+            }
+        }
+    }
+}

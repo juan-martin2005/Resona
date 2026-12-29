@@ -1,0 +1,94 @@
+import { Theme } from "../theme.slint";
+
+export component Tooltip inherits Rectangle {
+    in property <string> text;
+
+    height: max(28px, label.preferred-height + 10px);
+    width: label.preferred-width + 18px;
+    border-radius: Theme.radius-sm;
+    background: Theme.tooltip-bg;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    label := Text {
+        text: root.text;
+        color: Theme.tooltip-text;
+        font-size: Theme.font-sm;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <image> active-icon;
+    in property <bool> has-active-icon: false;
+    in property <bool> active: false;
+    in property <bool> disabled: false;
+    in property <bool> danger: false;
+    in property <float> idle-opacity: 1.0;
+    in property <length> size: 32px;
+    in property <length> icon-size: 18px;
+    in property <string> tooltip: "";
+    in property <bool> tooltip-align-left: false;
+    in property <bool> tooltip-align-right: false;
+    in property <bool> tooltip-left: false;
+    callback clicked();
+
+    width: root.size;
+    height: root.size;
+    border-radius: Theme.radius-pill;
+    background: !root.disabled && touch.has-hover
+        ? Theme.bg-surface-hover
+        : Colors.transparent;
+
+    animate background {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        opacity: root.disabled ? 0.35 : (touch.has-hover || root.active ? 1.0 : root.idle-opacity);
+        source: root.active && root.has-active-icon ? root.active-icon : root.icon;
+        image-fit: contain;
+        colorize: root.disabled
+            ? Theme.text-muted
+            : (root.danger && touch.has-hover
+                ? Theme.error-text
+                : (root.active
+                    ? Theme.accent
+                    : (touch.has-hover ? Theme.text-primary : Theme.text-secondary)));
+
+        animate colorize {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => {
+            if !root.disabled {
+                root.clicked();
+            }
+        }
+    }
+
+    if !root.disabled && touch.has-hover && root.tooltip != "": Tooltip {
+        y: root.tooltip-left ? (parent.height - self.height) / 2 : (-self.height - 6px);
+        x: root.tooltip-left
+            ? (-self.width - 8px)
+            : (root.tooltip-align-left
+                ? 0px
+                : (root.tooltip-align-right
+                    ? (parent.width - self.width)
+                    : (parent.width - self.width) / 2));
+        text: root.tooltip;
+    }
+}

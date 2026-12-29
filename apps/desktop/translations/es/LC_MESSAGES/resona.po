@@ -1,0 +1,316 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Resona 0.1.0\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+# Sidebar
+msgid "Local library"
+msgstr "Biblioteca local"
+
+msgid "Home"
+msgstr "Inicio"
+
+msgid "Songs"
+msgstr "Canciones"
+
+msgid "Albums"
+msgstr "Álbumes"
+
+msgid "Artists"
+msgstr "Artistas"
+
+msgid "Playlists"
+msgstr "Playlists"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "{n} track in library"
+msgid_plural "{n} tracks in library"
+msgstr[0] "{n} pista en biblioteca"
+msgstr[1] "{n} pistas en biblioteca"
+
+# Column headers
+msgid "TITLE"
+msgstr "TÍTULO"
+
+msgid "TITLE ↑"
+msgstr "TÍTULO ↑"
+
+msgid "TITLE ↓"
+msgstr "TÍTULO ↓"
+
+msgid "ARTIST"
+msgstr "ARTISTA"
+
+msgid "ARTIST ↑"
+msgstr "ARTISTA ↑"
+
+msgid "ARTIST ↓"
+msgstr "ARTISTA ↓"
+
+msgid "ALBUM"
+msgstr "ÁLBUM"
+
+msgid "ALBUM ↑"
+msgstr "ÁLBUM ↑"
+
+msgid "ALBUM ↓"
+msgstr "ÁLBUM ↓"
+
+msgid "TIME"
+msgstr "DUR."
+
+msgid "TIME ↑"
+msgstr "DUR. ↑"
+
+msgid "TIME ↓"
+msgstr "DUR. ↓"
+
+# Main header & actions
+msgid "Sortable list with instant FTS5 search"
+msgstr "Ordenable y con búsqueda instantánea FTS5"
+
+msgid "Add music"
+msgstr "Agregar música"
+
+msgid "Music folder"
+msgstr "Carpeta de música"
+
+msgid "Index a folder with automatic updates"
+msgstr "Indexa una carpeta con detección automática de cambios"
+
+msgid "Audio file"
+msgstr "Archivo de audio"
+
+msgid "Open a single audio file (MP3, FLAC, OGG, WAV...)"
+msgstr "Abre un archivo de audio individual (MP3, FLAC, OGG, WAV...)"
+
+msgid "Clear library"
+msgstr "Vaciar biblioteca"
+
+msgid "Search by title, artist, or album..."
+msgstr "Buscar por título, artista o álbum..."
+
+msgid "← Albums"
+msgstr "← Álbumes"
+
+msgid "← Artists"
+msgstr "← Artistas"
+
+msgid "Play"
+msgstr "Reproducir"
+
+# Playlists
+msgid "New playlist..."
+msgstr "Nueva playlist..."
+
+msgid "New playlist name..."
+msgstr "Nombre de la nueva playlist..."
+
+msgid "Create"
+msgstr "Crear"
+
+msgid "Choose a playlist"
+msgstr "Elige una playlist"
+
+msgid "Delete"
+msgstr "Eliminar"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+# Empty states
+msgid "No matching tracks"
+msgstr "No se encontraron coincidencias"
+
+msgid "Try a different search term or clear the filter to view your full library."
+msgstr "Prueba con otro término de búsqueda o limpia el filtro para ver toda tu biblioteca."
+
+msgid "No music added yet"
+msgstr "Aún no se ha agregado música"
+
+msgid "Click \"Add music\" below or go to Settings to index a folder or open an audio file."
+msgstr "Pulsa «Agregar música» abajo o ve a Ajustes para indexar una carpeta o abrir un archivo de audio."
+
+msgid "No albums yet"
+msgstr "Aún no hay álbumes"
+
+msgid "Click \"Add music\" below or go to Settings to add a folder and group your tracks by album."
+msgstr "Pulsa «Agregar música» abajo o ve a Ajustes para agregar una carpeta y agrupar tus canciones por álbum."
+
+msgid "No artists yet"
+msgstr "Aún no hay artistas"
+
+msgid "Click \"Add music\" below or go to Settings to add a folder and organize your library by artist."
+msgstr "Pulsa «Agregar música» abajo o ve a Ajustes para agregar una carpeta y organizar tu biblioteca por artista."
+
+msgid "No favorite tracks yet"
+msgstr "Aún no tienes canciones favoritas"
+
+msgid "Mark tracks with the heart icon from Songs, Albums, Artists, or the player bar to add them here."
+msgstr "Marca canciones con el ícono de corazón desde Canciones, Álbumes, Artistas o la barra de reproducción para agregarlas aquí."
+
+msgid "This playlist is empty"
+msgstr "Esta playlist está vacía"
+
+msgid "Go to Songs, Albums, or Artists and click the menu button next to a track's duration to add it to this playlist."
+msgstr "Ve a Canciones, Álbumes o Artistas y pulsa el botón de menú junto a la duración de una canción para agregarla a esta playlist."
+
+msgid "Go to Songs"
+msgstr "Ir a Canciones"
+
+msgid "No tracks in this view"
+msgstr "No hay canciones en esta vista"
+
+msgid "No tracks were found for this selection. Return to the previous list or rescan your folders in Settings."
+msgstr "No se encontraron pistas para esta selección. Vuelve a la lista anterior o reescanea tus carpetas en Ajustes."
+
+msgid "Create or select a playlist on the left.\nIn Songs, use the menu button to add tracks."
+msgstr "Crea o selecciona una playlist a la izquierda.\nEn Canciones, usa el botón de menú para añadir pistas."
+
+# Player bar & Now Playing
+msgid "Not playing"
+msgstr "Sin reproducción"
+
+msgid "Select a track"
+msgstr "Selecciona una pista"
+
+msgid "Add to favorites"
+msgstr "Añadir a favoritos"
+
+msgid "Remove from favorites"
+msgstr "Quitar de favoritos"
+
+msgid "Play next"
+msgstr "Reproducir a continuación"
+
+msgid "Add to playlist"
+msgstr "Añadir a playlist"
+
+msgid "Remove from playlist"
+msgstr "Quitar de la playlist"
+
+msgid "Shuffle (Ctrl+S)"
+msgstr "Aleatorio (Ctrl+S)"
+
+msgid "Previous (Ctrl+Left)"
+msgstr "Anterior (Ctrl+Izquierda)"
+
+msgid "Next (Ctrl+Right)"
+msgstr "Siguiente (Ctrl+Derecha)"
+
+msgid "Play (Space)"
+msgstr "Reproducir (Space)"
+
+msgid "Pause (Space)"
+msgstr "Pausar (Space)"
+
+msgid "Repeat off (Ctrl+R)"
+msgstr "Sin repetir (Ctrl+R)"
+
+msgid "Repeat all (Ctrl+R)"
+msgstr "Repetir todo (Ctrl+R)"
+
+msgid "Repeat one (Ctrl+R)"
+msgstr "Repetir pista (Ctrl+R)"
+
+msgid "Mute (Ctrl+M)"
+msgstr "Silenciar (Ctrl+M)"
+
+msgid "Unmute (Ctrl+M)"
+msgstr "Activar sonido (Ctrl+M)"
+
+msgid "Volume (Ctrl+Up/Down)"
+msgstr "Volumen (Ctrl+Arriba/Abajo)"
+
+msgid "Queue (Ctrl+Q)"
+msgstr "Cola (Ctrl+Q)"
+
+msgid "Now playing (Ctrl+E)"
+msgstr "Reproduciendo ahora (Ctrl+E)"
+
+msgid "Close view (Ctrl+E / Esc)"
+msgstr "Cerrar vista (Ctrl+E / Esc)"
+
+msgid "Back (Esc)"
+msgstr "Volver (Esc)"
+
+msgid "NOW PLAYING"
+msgstr "REPRODUCIENDO AHORA"
+
+# Queue panel
+msgid "Queue ({})"
+msgstr "Cola ({})"
+
+msgid "Clear"
+msgstr "Limpiar"
+
+msgid "The queue is empty.\nDouble-click a song or use Play next to add it here."
+msgstr "La cola está vacía.\nHaz doble clic en una canción o usa Reproducir a continuación para añadirla aquí."
+
+# Folders
+msgid "Rescan"
+msgstr "Reescanear"
+
+msgid "Remove"
+msgstr "Quitar"
+
+# Settings & About
+msgid "Appearance"
+msgstr "Apariencia"
+
+msgid "Dark mode"
+msgstr "Modo Oscuro"
+
+msgid "Light mode"
+msgstr "Modo Claro"
+
+msgid "Switch between Resona's dark and light palettes"
+msgstr "Alterna entre la paleta oscura y la paleta clara de Resona"
+
+msgid "Dynamic color from album art"
+msgstr "Color dinámico según la carátula"
+
+msgid "Extract a Material tonal palette from the current album"
+msgstr "Extrae una paleta tonal Material desde el álbum en reproducción"
+
+msgid "Language"
+msgstr "Idioma"
+
+msgid "Changes apply immediately across the interface"
+msgstr "Los cambios se aplican al instante en toda la interfaz"
+
+msgid "Auto"
+msgstr "Auto"
+
+msgid "Library folders"
+msgstr "Carpetas de la biblioteca"
+
+msgid "Scans your folders for audio metadata and cover art,\nkeeping your library synced without modifying files."
+msgstr "Escanea tus carpetas para leer metadatos y carátulas,\nsincronizando tu biblioteca sin modificar tus archivos."
+
+msgid "Index music"
+msgstr "Indexar música"
+
+msgid "Add a folder to your library or open a single audio file"
+msgstr "Agrega una carpeta a tu biblioteca o abre un archivo de audio"
+
+msgid "No folders added yet. Click \"Add music\" above to index a folder."
+msgstr "Aún no has añadido carpetas. Pulsa «Agregar música» arriba para indexar una carpeta."
+
+msgid "About"
+msgstr "Acerca de"
+
+msgid "Resona v{}"
+msgstr "Resona v{}"
+
+msgid "License: GPL-3.0-or-later"
+msgstr "Licencia: GPL-3.0-or-later"
+
+msgid "Icons by Lucide (ISC License) · Built with Rust & Slint"
+msgstr "Íconos de Lucide (licencia ISC) · Hecho con Rust y Slint"

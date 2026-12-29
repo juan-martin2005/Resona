@@ -1,0 +1,246 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { IconButton } from "icon_button.slint";
+import { PlaylistItem } from "library_views.slint";
+
+component PickerPlaylistRow inherits Rectangle {
+    in property <PlaylistItem> playlist;
+    callback chosen(int);
+
+    height: 48px;
+    border-radius: Theme.radius-sm;
+    background: row-touch.has-hover ? Theme.bg-surface-hover : Colors.transparent;
+
+    animate background {
+        duration: 140ms;
+        easing: ease-in-out;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        spacing: Theme.space-sm;
+
+        Image {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            source: root.playlist.is-favorites ? Icons.heart-filled : Icons.list-music;
+            image-fit: contain;
+            colorize: root.playlist.is-favorites ? Theme.accent : Theme.text-secondary;
+
+            animate colorize {
+                duration: Theme.theme-transition;
+                easing: ease-in-out;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            alignment: center;
+            spacing: 1px;
+
+            Text {
+                text: root.playlist.name;
+                color: Theme.text-primary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.playlist.track-count-label;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+        }
+    }
+
+    row-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.chosen(root.playlist.id);
+        }
+    }
+}
+
+export component AddToPlaylistDialog inherits Rectangle {
+    in property <bool> is-open: false;
+    in property <string> track-title: "";
+    in property <string> track-artist: "";
+    in property <[PlaylistItem]> playlists;
+    in-out property <string> new-playlist-name: "";
+    callback create-playlist(string);
+    callback playlist-chosen(int);
+    callback closed();
+
+    visible: root.is-open;
+    background: Theme.modal-backdrop;
+
+    // Clic fuera de la tarjeta cierra el modal
+    TouchArea {
+        clicked => { root.closed(); }
+    }
+
+    Rectangle {
+        width: 400px;
+        height: 430px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        clip: true;
+
+        animate background, border-color {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+
+        // Absorber clics internos para no cerrar el modal
+        TouchArea {}
+
+        VerticalLayout {
+            padding: Theme.space-md;
+            spacing: Theme.space-sm;
+
+            // Cabecera
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    spacing: 2px;
+
+                    Text {
+                        text: @tr("Add to playlist");
+                        color: Theme.text-primary;
+                        font-size: Theme.font-md;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.track-artist != ""
+                            ? root.track-title + " — " + root.track-artist
+                            : root.track-title;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        overflow: elide;
+                    }
+                }
+
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    icon-size: 16px;
+                    icon: Icons.x;
+                    clicked => { root.closed(); }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            // Crear nueva playlist antes de agregar
+            HorizontalLayout {
+                height: 36px;
+                spacing: Theme.space-xs;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-surface-elevated;
+                    border-width: 1px;
+                    border-color: new-pl-input.has-focus ? Theme.accent : Theme.border-subtle;
+                    clip: true;
+
+                    if root.new-playlist-name == "": Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: @tr("New playlist name...");
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    new-pl-input := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text <=> root.new-playlist-name;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-xs;
+                        single-line: true;
+                        vertical-alignment: center;
+
+                        accepted => {
+                            root.create-playlist(root.new-playlist-name);
+                            root.new-playlist-name = "";
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: Theme.radius-sm;
+                    background: create-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                    animate background {
+                        duration: Theme.theme-transition;
+                        easing: ease-in-out;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+
+                        Text {
+                            text: @tr("Create");
+                            color: Theme.on-accent;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    create-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.create-playlist(root.new-playlist-name);
+                            root.new-playlist-name = "";
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: @tr("Choose a playlist");
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+            }
+
+            // Lista virtualizada de playlists existentes
+            ListView {
+                vertical-stretch: 1;
+
+                for pl in root.playlists: PickerPlaylistRow {
+                    playlist: pl;
+                    chosen(id) => { root.playlist-chosen(id); }
+                }
+            }
+        }
+    }
+}

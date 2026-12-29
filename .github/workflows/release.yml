@@ -1,0 +1,365 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag/version label for dry-run artifacts (e.g. v0.1.0-beta.1)"
+        required: true
+        default: "v0.1.0-beta.1"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Workspace
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      deb_version: ${{ steps.meta.outputs.deb_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          DEB_VERSION="${VERSION//-/\~}"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "deb_version=$DEB_VERSION"
+            echo "is_prerelease=$IS_PRE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release tag=$TAG version=$VERSION deb_version=$DEB_VERSION prerelease=$IS_PRE"
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Check licenses with cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p resona
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.verify.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist, stage_win | Out-Null
+          Copy-Item target/release/resona.exe stage_win/
+          Copy-Item README.md stage_win/
+          Copy-Item LICENSE stage_win/
+          Compress-Archive -Path stage_win/* -DestinationPath "dist/resona-$tag-windows-x86_64-portable.zip" -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.verify.outputs.tag }}"
+          $version = "${{ needs.verify.outputs.version }}"
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultPath
+            }
+          }
+          & $iscc "/DMyAppVersion=$version" "/DMyOutputBaseFilename=resona-$tag-windows-x86_64-setup" "packaging\windows\resona.iss"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: dist/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: verify
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libfuse2 \
+            file \
+            desktop-file-utils \
+            dpkg-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p resona
+
+      - name: Package tar.gz, deb, and AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.verify.outputs.tag }}"
+          DEB_VERSION="${{ needs.verify.outputs.deb_version }}"
+          mkdir -p dist
+
+          # 1. Portable tar.gz
+          STAGE_TAR="stage_tar/resona-${TAG}-linux-x86_64"
+          mkdir -p "$STAGE_TAR"
+          cp target/release/resona "$STAGE_TAR/"
+          cp packaging/linux/resona.desktop "$STAGE_TAR/"
+          cp apps/desktop/assets/icons/icon-256.png "$STAGE_TAR/resona.png"
+          cp README.md LICENSE "$STAGE_TAR/"
+          tar -czf "dist/resona-${TAG}-linux-x86_64.tar.gz" -C stage_tar "resona-${TAG}-linux-x86_64"
+
+          # 2. Debian package (.deb)
+          PKG_DIR="pkg_deb"
+          mkdir -p "$PKG_DIR/DEBIAN" \
+                   "$PKG_DIR/usr/bin" \
+                   "$PKG_DIR/usr/share/applications" \
+                   "$PKG_DIR/usr/share/icons/hicolor/256x256/apps" \
+                   "$PKG_DIR/usr/share/doc/resona"
+          cp target/release/resona "$PKG_DIR/usr/bin/resona"
+          chmod 755 "$PKG_DIR/usr/bin/resona"
+          cp packaging/linux/resona.desktop "$PKG_DIR/usr/share/applications/resona.desktop"
+          cp apps/desktop/assets/icons/icon-256.png "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/resona.png"
+          cp LICENSE "$PKG_DIR/usr/share/doc/resona/copyright"
+          cat > "$PKG_DIR/DEBIAN/control" <<EOF
+          Package: resona
+          Version: ${DEB_VERSION}
+          Section: sound
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6 (>= 2.35), libasound2, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libgl1, libegl1
+          Maintainer: Resona Contributors <https://github.com/juan-martin2005/Resona>
+          Description: Native cross-platform music player written in Rust and Slint
+          EOF
+          dpkg-deb --build --root-owner-group "$PKG_DIR" "dist/resona-${TAG}-linux-x86_64.deb"
+
+          # 3. AppImage
+          APPDIR="Resona.AppDir"
+          mkdir -p "$APPDIR/usr/bin"
+          cp target/release/resona "$APPDIR/usr/bin/resona"
+          chmod 755 "$APPDIR/usr/bin/resona"
+          cp packaging/linux/resona.desktop "$APPDIR/resona.desktop"
+          cp apps/desktop/assets/icons/icon-256.png "$APPDIR/resona.png"
+          ln -sf resona.png "$APPDIR/.DirIcon"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/resona" "$@"
+          EOF
+          chmod 755 "$APPDIR/AppRun"
+          curl -fsSL -o appimagetool-x86_64.AppImage \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run \
+            "$APPDIR" "dist/resona-${TAG}-linux-x86_64.AppImage"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: dist/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (Universal arm64 + x86_64)
+    needs: verify
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: |
+          cargo build --release -p resona --target aarch64-apple-darwin
+          cargo build --release -p resona --target x86_64-apple-darwin
+
+      - name: Assemble Universal .app and .dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.verify.outputs.tag }}"
+          VERSION="${{ needs.verify.outputs.version }}"
+          mkdir -p dist dmg_stage/Resona.app/Contents/MacOS dmg_stage/Resona.app/Contents/Resources
+
+          # Combine arm64 + x86_64 into a single Universal binary
+          lipo -create -output dmg_stage/Resona.app/Contents/MacOS/resona \
+            target/aarch64-apple-darwin/release/resona \
+            target/x86_64-apple-darwin/release/resona
+          chmod 755 dmg_stage/Resona.app/Contents/MacOS/resona
+
+          # Build Resona.icns from icon-256.png
+          ICONSET="Resona.iconset"
+          mkdir -p "$ICONSET"
+          SRC_PNG="apps/desktop/assets/icons/icon-256.png"
+          sips -z 16 16   "$SRC_PNG" --out "$ICONSET/icon_16x16.png" >/dev/null
+          sips -z 32 32   "$SRC_PNG" --out "$ICONSET/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32   "$SRC_PNG" --out "$ICONSET/icon_32x32.png" >/dev/null
+          sips -z 64 64   "$SRC_PNG" --out "$ICONSET/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128 "$SRC_PNG" --out "$ICONSET/icon_128x128.png" >/dev/null
+          sips -z 256 256 "$SRC_PNG" --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          cp "$SRC_PNG" "$ICONSET/icon_256x256.png"
+          sips -z 512 512 "$SRC_PNG" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512 "$SRC_PNG" --out "$ICONSET/icon_512x512.png" >/dev/null
+          iconutil -c icns "$ICONSET" -o dmg_stage/Resona.app/Contents/Resources/Resona.icns
+
+          # Populate Info.plist with release version
+          sed "s/__VERSION__/${VERSION}/g" packaging/macos/Info.plist \
+            > dmg_stage/Resona.app/Contents/Info.plist
+
+          # Ad-hoc sign so Apple Silicon runs the binary cleanly
+          codesign --force --deep --sign - dmg_stage/Resona.app
+
+          # Create drag-and-drop DMG
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "Resona" -srcfolder dmg_stage -ov -format UDZO \
+            "dist/resona-${TAG}-macos-universal.dmg"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-assets
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build-windows, build-linux, build-macos]
+    runs-on: ubuntu-22.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ### Descargas para ${{ needs.verify.outputs.tag }}
+
+            - **Windows (x86_64):**
+              - `resona-${{ needs.verify.outputs.tag }}-windows-x86_64-setup.exe` (instalador por usuario)
+              - `resona-${{ needs.verify.outputs.tag }}-windows-x86_64-portable.zip` (portable)
+            - **Linux (x86_64, glibc 2.35+):**
+              - `resona-${{ needs.verify.outputs.tag }}-linux-x86_64.AppImage` (`chmod +x` y ejecutar)
+              - `resona-${{ needs.verify.outputs.tag }}-linux-x86_64.deb` (`sudo apt install ./archivo.deb`)
+              - `resona-${{ needs.verify.outputs.tag }}-linux-x86_64.tar.gz` (portable)
+            - **macOS (Universal Apple Silicon + Intel):**
+              - `resona-${{ needs.verify.outputs.tag }}-macos-universal.dmg` (arrastrar `Resona.app` a `Applications`)
+            - **Integridad:** `SHA256SUMS.txt`
+
+            ### Notas de instalación (Beta sin firma comercial)
+            - **Windows (SmartScreen):** Si aparece *"Windows protegió tu PC"*, pulsa **Más información → Ejecutar de todas formas**.
+            - **macOS (Gatekeeper):** Si macOS indica que la aplicación no está verificada, tras moverla a `/Applications` ejecuta:
+              ```bash
+              xattr -cr /Applications/Resona.app
+              ```

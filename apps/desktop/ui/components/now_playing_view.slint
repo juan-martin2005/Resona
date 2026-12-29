@@ -1,0 +1,295 @@
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { CoverArt } from "cover_art.slint";
+import { IconButton, Tooltip } from "icon_button.slint";
+import { ScrubBar } from "player_bar.slint";
+
+export component NowPlayingView inherits Rectangle {
+    in property <string> current-title: @tr("Not playing");
+    in property <string> current-artist: @tr("Select a track");
+    in property <string> current-album: "";
+    in property <bool> has-cover: false;
+    in property <image> cover;
+    in property <bool> has-active-track: false;
+    in property <bool> current-is-favorite: false;
+    in property <bool> is-playing: false;
+    in property <bool> shuffle-enabled: false;
+    in property <int> repeat-mode: 0;
+    in property <float> progress: 0.0;
+    in property <string> elapsed-text: "0:00";
+    in property <string> duration-text: "0:00";
+
+    callback close-clicked();
+    callback toggle-queue();
+    callback toggle-favorite();
+    callback toggle-play();
+    callback previous-track();
+    callback next-track();
+    callback toggle-shuffle();
+    callback toggle-repeat();
+    callback seek-preview(float);
+    callback seek-requested(float);
+    callback seek-cancelled();
+
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+    background: @linear-gradient(155deg, Theme.now-playing-bg-start 0%, Theme.now-playing-bg-end 100%);
+
+    animate background, border-color {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    VerticalLayout {
+        padding: Theme.space-lg;
+        spacing: Theme.space-md;
+
+        // Cabecera superior
+        HorizontalLayout {
+            height: 36px;
+            spacing: Theme.space-md;
+
+            Rectangle {
+                height: 32px;
+                border-radius: Theme.radius-pill;
+                background: back-touch.has-hover ? Theme.bg-surface-hover : Theme.accent-soft;
+
+                animate background {
+                    duration: Theme.theme-transition;
+                    easing: ease-in-out;
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    spacing: 6px;
+
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        y: (parent.height - self.height) / 2;
+                        source: Icons.x;
+                        image-fit: contain;
+                        colorize: Theme.text-primary;
+                    }
+
+                    Text {
+                        text: @tr("Back (Esc)");
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                back-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close-clicked(); }
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: @tr("NOW PLAYING");
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            IconButton {
+                icon: Icons.list-music;
+                icon-size: 18px;
+                tooltip: @tr("Queue (Ctrl+Q)");
+                tooltip-left: true;
+                clicked => { root.toggle-queue(); }
+            }
+        }
+
+        // Carátula grande y metadatos
+        VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: Theme.space-md;
+
+            HorizontalLayout {
+                alignment: center;
+
+                CoverArt {
+                    width: 264px;
+                    height: 264px;
+                    corner-radius: Theme.radius-lg;
+                    glyph-size: 64px;
+                    has-image: root.has-cover;
+                    source: root.cover;
+                }
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: Theme.space-xs;
+
+                    Text {
+                        text: root.current-title;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-xl;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: Icons.heart;
+                        active-icon: Icons.heart-filled;
+                        has-active-icon: true;
+                        active: root.current-is-favorite;
+                        disabled: !root.has-active-track;
+                        icon-size: 20px;
+                        tooltip: root.current-is-favorite ? @tr("Remove from favorites") : @tr("Add to favorites");
+                        clicked => { root.toggle-favorite(); }
+                    }
+                }
+
+                Text {
+                    text: root.current-album != ""
+                        ? root.current-artist + " · " + root.current-album
+                        : root.current-artist;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-md;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            // Barra de progreso ampliada (Silent Scrubbing)
+            HorizontalLayout {
+                alignment: center;
+                padding-left: 24px;
+                padding-right: 24px;
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    max-width: 560px;
+                    spacing: Theme.space-sm;
+
+                    Text {
+                        width: 42px;
+                        text: root.elapsed-text;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
+                    ScrubBar {
+                        horizontal-stretch: 1;
+                        bar-height: 6px;
+                        value: root.progress;
+                        scrub-preview(val) => { root.seek-preview(val); }
+                        scrub-committed(val) => { root.seek-requested(val); }
+                        scrub-cancelled => { root.seek-cancelled(); }
+                    }
+
+                    Text {
+                        width: 42px;
+                        text: root.duration-text;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Controles destacados
+            HorizontalLayout {
+                alignment: center;
+                spacing: Theme.space-md;
+
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 40px;
+                    icon-size: 18px;
+                    icon: Icons.shuffle;
+                    tooltip: @tr("Shuffle (Ctrl+S)");
+                    active: root.shuffle-enabled;
+                    clicked => { root.toggle-shuffle(); }
+                }
+
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 44px;
+                    icon-size: 22px;
+                    icon: Icons.skip-back;
+                    tooltip: @tr("Previous (Ctrl+Left)");
+                    clicked => { root.previous-track(); }
+                }
+
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: Theme.radius-pill;
+                    background: np-play-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                    animate background {
+                        duration: Theme.theme-transition;
+                        easing: ease-in-out;
+                    }
+
+                    Image {
+                        width: 24px;
+                        height: 24px;
+                        x: (parent.width - self.width) / 2 + (root.is-playing ? 0px : 2px);
+                        y: (parent.height - self.height) / 2;
+                        source: root.is-playing ? Icons.pause : Icons.play;
+                        image-fit: contain;
+                        colorize: Theme.on-accent;
+
+                        animate colorize {
+                            duration: Theme.theme-transition;
+                            easing: ease-in-out;
+                        }
+                    }
+
+                    np-play-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-play(); }
+                    }
+
+                    if np-play-touch.has-hover: Tooltip {
+                        y: -34px;
+                        x: (parent.width - self.width) / 2;
+                        text: root.is-playing ? @tr("Pause (Space)") : @tr("Play (Space)");
+                    }
+                }
+
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 44px;
+                    icon-size: 22px;
+                    icon: Icons.skip-forward;
+                    tooltip: @tr("Next (Ctrl+Right)");
+                    clicked => { root.next-track(); }
+                }
+
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 40px;
+                    icon-size: 18px;
+                    icon: root.repeat-mode == 2 ? Icons.repeat-1 : Icons.repeat;
+                    tooltip: root.repeat-mode == 0 ? @tr("Repeat off (Ctrl+R)") : (root.repeat-mode == 1 ? @tr("Repeat all (Ctrl+R)") : @tr("Repeat one (Ctrl+R)"));
+                    active: root.repeat-mode > 0;
+                    clicked => { root.toggle-repeat(); }
+                }
+            }
+        }
+    }
+}

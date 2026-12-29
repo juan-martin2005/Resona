@@ -1,0 +1,36 @@
+/target
+*.rs.bk
+.DS_Store
+Thumbs.db
+
+# Rust
+/target
+*.rs.bk
+
+# Empaquetado local (Inno Setup, AppImage, .deb, .dmg)
+/dist/
+/stage_win/
+/stage_tar/
+/pkg_deb/
+/Resona.AppDir/
+/Resona.iconset/
+/dmg_stage/
+/release-assets/
+*.AppImage
+*.deb
+*.dmg
+
+# SQLite / logs / entorno local
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+
+# SO y editores
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp

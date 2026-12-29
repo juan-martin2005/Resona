@@ -1,0 +1,231 @@
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { CoverArt } from "cover_art.slint";
+import { IconButton } from "icon_button.slint";
+
+export struct TrackItem {
+    id: int,
+    index-label: string,
+    title: string,
+    artist: string,
+    album: string,
+    duration: string,
+    is-active: bool,
+    is-favorite: bool,
+    has-cover: bool,
+    cover-image: image,
+}
+
+export component TrackRow inherits Rectangle {
+    in property <TrackItem> track;
+    in property <bool> selected: false;
+    in property <bool> is-playing: false;
+    in property <bool> show-remove-from-playlist: false;
+    callback row-clicked(int);
+    callback row-double-clicked(int);
+    callback favorite-clicked(int);
+    callback play-next-clicked(int);
+    callback secondary-action-clicked(int);
+
+    height: 56px;
+    border-radius: Theme.radius-sm;
+    border-width: root.track.is-active ? 1px : 0px;
+    border-color: root.track.is-active ? Theme.accent-soft : Colors.transparent;
+    background: root.track.is-active
+        ? Theme.accent-soft
+        : (root.selected
+            ? Theme.bg-surface-elevated
+            : (info-touch.has-hover ? Theme.bg-surface-hover : Colors.transparent));
+
+    animate background, border-color {
+        duration: 140ms;
+        easing: ease-in-out;
+    }
+
+    // Indicador lateral vertical para la pista activa
+    Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: root.track.is-active ? 26px : 0px;
+        border-radius: Theme.radius-pill;
+        background: Theme.accent;
+
+        animate height, background {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+    }
+
+    // TouchAreas hermanos no solapados entre la zona de la fila y los botones de acción
+    HorizontalLayout {
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        spacing: Theme.space-sm;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            background: Colors.transparent;
+
+            info-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.row-clicked(root.track.id);
+                }
+                double-clicked => {
+                    root.row-double-clicked(root.track.id);
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                Rectangle {
+                    width: 32px;
+                    background: Colors.transparent;
+
+                    if root.track.is-active: Image {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: root.is-playing ? Icons.volume-2 : Icons.play;
+                        image-fit: contain;
+                        colorize: Theme.accent;
+
+                        animate colorize {
+                            duration: Theme.theme-transition;
+                            easing: ease-in-out;
+                        }
+                    }
+
+                    if !root.track.is-active: Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.track.index-label;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-sm;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                CoverArt {
+                    width: 38px;
+                    height: 38px;
+                    y: (parent.height - self.height) / 2;
+                    corner-radius: Theme.radius-sm;
+                    glyph-size: 16px;
+                    has-image: root.track.has-cover;
+                    source: root.track.cover-image;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 3;
+                    min-width: 160px;
+                    preferred-width: 0px;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.track.title;
+                        color: root.track.is-active ? Theme.accent : Theme.text-primary;
+                        font-size: Theme.font-md;
+                        font-weight: root.track.is-active ? 600 : 500;
+                        horizontal-alignment: left;
+                        overflow: elide;
+
+                        animate color {
+                            duration: Theme.theme-transition;
+                            easing: ease-in-out;
+                        }
+                    }
+
+                    Text {
+                        text: root.track.artist;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: left;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 2;
+                    min-width: 120px;
+                    preferred-width: 0px;
+                    text: root.track.album;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    width: 56px;
+                    text: root.track.duration;
+                    color: root.track.is-active ? Theme.accent : Theme.text-muted;
+                    font-size: Theme.font-sm;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+
+                    animate color {
+                        duration: Theme.theme-transition;
+                        easing: ease-in-out;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            width: 90px;
+            spacing: 2px;
+            alignment: end;
+
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 28px;
+                icon-size: 15px;
+                icon: Icons.heart;
+                active-icon: Icons.heart-filled;
+                has-active-icon: true;
+                active: root.track.is-favorite;
+                disabled: root.track.id < 0;
+                tooltip: root.track.is-favorite ? @tr("Remove from favorites") : @tr("Add to favorites");
+                tooltip-left: true;
+                idle-opacity: info-touch.has-hover || root.track.is-favorite || root.selected ? 1.0 : 0.45;
+                clicked => {
+                    root.favorite-clicked(root.track.id);
+                }
+            }
+
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 28px;
+                icon-size: 15px;
+                icon: Icons.list-music;
+                tooltip: @tr("Play next");
+                tooltip-left: true;
+                idle-opacity: info-touch.has-hover || root.selected ? 1.0 : 0.45;
+                clicked => {
+                    root.play-next-clicked(root.track.id);
+                }
+            }
+
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 28px;
+                icon-size: 15px;
+                icon: root.show-remove-from-playlist ? Icons.x : Icons.ellipsis-vertical;
+                danger: root.show-remove-from-playlist;
+                tooltip: root.show-remove-from-playlist ? @tr("Remove from playlist") : @tr("Add to playlist");
+                tooltip-left: true;
+                idle-opacity: info-touch.has-hover || root.selected ? 1.0 : 0.45;
+                clicked => {
+                    root.secondary-action-clicked(root.track.id);
+                }
+            }
+        }
+    }
+}

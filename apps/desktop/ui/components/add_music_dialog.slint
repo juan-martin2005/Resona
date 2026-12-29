@@ -1,0 +1,146 @@
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { IconButton } from "icon_button.slint";
+
+component AddOptionCard inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> description;
+    callback clicked();
+
+    height: 64px;
+    border-radius: Theme.radius-md;
+    background: t.has-hover ? Theme.bg-surface-hover : Theme.bg-surface-elevated;
+    border-width: 1px;
+    border-color: t.has-hover ? Theme.accent-soft : Theme.border-subtle;
+
+    animate background, border-color {
+        duration: 140ms;
+        easing: ease-in-out;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-md;
+        padding-right: Theme.space-md;
+        spacing: Theme.space-sm;
+
+        Image {
+            width: 20px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            image-fit: contain;
+            colorize: Theme.accent;
+
+            animate colorize {
+                duration: Theme.theme-transition;
+                easing: ease-in-out;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.title;
+                color: Theme.text-primary;
+                font-size: Theme.font-md;
+                font-weight: 600;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.description;
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+        }
+    }
+
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AddMusicDialog inherits Rectangle {
+    in property <bool> is-open: false;
+    callback pick-folder();
+    callback pick-file();
+    callback closed();
+
+    visible: root.is-open;
+    background: Theme.modal-backdrop;
+
+    // Clic fuera de la tarjeta cierra el diálogo
+    TouchArea {
+        clicked => { root.closed(); }
+    }
+
+    Rectangle {
+        width: 420px;
+        height: content.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        clip: true;
+
+        animate background, border-color {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+
+        // Absorber clics internos para no cerrar el diálogo
+        TouchArea {}
+
+        content := VerticalLayout {
+            padding: Theme.space-md;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: @tr("Add music");
+                    color: Theme.text-primary;
+                    font-size: Theme.font-md;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    icon-size: 16px;
+                    icon: Icons.x;
+                    clicked => { root.closed(); }
+                }
+            }
+
+            AddOptionCard {
+                icon: Icons.folder-plus;
+                title: @tr("Music folder");
+                description: @tr("Index a folder with automatic updates");
+                clicked => { root.pick-folder(); }
+            }
+
+            AddOptionCard {
+                icon: Icons.music;
+                title: @tr("Audio file");
+                description: @tr("Open a single audio file (MP3, FLAC, OGG, WAV...)");
+                clicked => { root.pick-file(); }
+            }
+        }
+    }
+}

@@ -1,0 +1,64 @@
+// Único archivo con literales hexadecimales de color.
+// Todos los componentes leen sus tokens desde `Theme` para soportar paleta dinámica en Fase 5.
+export global Theme {
+    // Superficies
+    in-out property <color> bg-base: #121216;
+    in-out property <color> bg-sidebar: #16161c;
+    in-out property <color> bg-surface: #1d1d25;
+    in-out property <color> bg-surface-elevated: #252530;
+    in-out property <color> bg-surface-hover: #2a2a37;
+    in-out property <color> bg-player-bar: #18181f;
+
+    // Texto y bordes
+    in-out property <color> text-primary: #f4f4f6;
+    in-out property <color> text-secondary: #a8a8b8;
+    in-out property <color> text-muted: #6f6f82;
+    in-out property <color> border-subtle: #ffffff14;
+
+    // Acentos (actualizables dinámicamente según la carátula)
+    in-out property <color> accent: #f27b35;
+    in-out property <color> accent-hover: #ff8e4d;
+    in-out property <color> accent-soft: #f27b3526;
+    in-out property <color> on-accent: #141210;
+
+    // Carátula y barras de control
+    in-out property <color> cover-placeholder-start: #2c2c38;
+    in-out property <color> cover-placeholder-end: #1e1e28;
+    in-out property <color> track-bar-bg: #ffffff20;
+
+    // Estados de error
+    in-out property <color> error-bg: #e0525224;
+    in-out property <color> error-border: #e0525255;
+    in-out property <color> error-text: #ff8a8a;
+
+    // Vista expandida "Reproduciendo ahora" y tooltips
+    in-out property <color> now-playing-bg-start: #261b17;
+    in-out property <color> now-playing-bg-end: #121216;
+    in-out property <color> tooltip-bg: #252530;
+    in-out property <color> tooltip-text: #f4f4f6;
+    in-out property <color> modal-backdrop: #0000008c;
+
+    // Radios de borde
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 12px;
+    out property <length> radius-lg: 16px;
+    out property <length> radius-pill: 999px;
+
+    // Espaciados y dimensiones
+    out property <length> space-xs: 6px;
+    out property <length> space-sm: 10px;
+    out property <length> space-md: 16px;
+    out property <length> space-lg: 24px;
+    out property <length> sidebar-width: 224px;
+    out property <length> player-bar-height: 88px;
+
+    // Tipografía
+    out property <length> font-xs: 11px;
+    out property <length> font-sm: 13px;
+    out property <length> font-md: 14px;
+    out property <length> font-lg: 22px;
+    out property <length> font-xl: 28px;
+
+    // Transición de paleta dinámica
+    out property <duration> theme-transition: 250ms;
+}

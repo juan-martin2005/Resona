@@ -1,0 +1,205 @@
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 40px;
+    border-radius: Theme.radius-sm;
+    background: root.active
+        ? Theme.accent-soft
+        : (touch.has-hover ? Theme.bg-surface-hover : Colors.transparent);
+
+    animate background {
+        duration: 160ms;
+        easing: ease-in-out;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        spacing: Theme.space-sm;
+        alignment: start;
+
+        Rectangle {
+            width: 3px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-pill;
+            background: root.active ? Theme.accent : Colors.transparent;
+
+            animate background {
+                duration: Theme.theme-transition;
+                easing: ease-in-out;
+            }
+        }
+
+        Image {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            image-fit: contain;
+            colorize: root.active ? Theme.accent : Theme.text-secondary;
+
+            animate colorize {
+                duration: Theme.theme-transition;
+                easing: ease-in-out;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: Theme.font-md;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+
+            animate color {
+                duration: Theme.theme-transition;
+                easing: ease-in-out;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in property <string> active-section: "songs";
+    in property <int> track-count: 0;
+    callback section-selected(string);
+
+    width: Theme.sidebar-width;
+    background: Theme.bg-sidebar;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+
+    animate background, border-color {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    VerticalLayout {
+        padding: Theme.space-md;
+        spacing: Theme.space-sm;
+
+        // Encabezado de marca
+        HorizontalLayout {
+            height: 44px;
+            spacing: Theme.space-sm;
+            padding-bottom: Theme.space-xs;
+
+            Image {
+                width: 34px;
+                height: 34px;
+                y: (parent.height - self.height) / 2;
+                source: Icons.logo;
+                image-fit: contain;
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 1px;
+
+                Text {
+                    text: "Resona";
+                    color: Theme.text-primary;
+                    font-size: 17px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: @tr("Local library");
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-subtle;
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+            padding-top: Theme.space-xs;
+
+            NavItem {
+                label: @tr("Home");
+                icon: Icons.house;
+                active: root.active-section == "home";
+                clicked => { root.section-selected("home"); }
+            }
+
+            NavItem {
+                label: @tr("Songs");
+                icon: Icons.music;
+                active: root.active-section == "songs";
+                clicked => { root.section-selected("songs"); }
+            }
+
+            NavItem {
+                label: @tr("Albums");
+                icon: Icons.disc-3;
+                active: root.active-section == "albums";
+                clicked => { root.section-selected("albums"); }
+            }
+
+            NavItem {
+                label: @tr("Artists");
+                icon: Icons.user;
+                active: root.active-section == "artists";
+                clicked => { root.section-selected("artists"); }
+            }
+
+            NavItem {
+                label: @tr("Playlists");
+                icon: Icons.list;
+                active: root.active-section == "playlists";
+                clicked => { root.section-selected("playlists"); }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: Colors.transparent;
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-subtle;
+        }
+
+        NavItem {
+            label: @tr("Settings");
+            icon: Icons.settings;
+            active: root.active-section == "settings";
+            clicked => { root.section-selected("settings"); }
+        }
+
+        Text {
+            text: @tr("{n} track in library" | "{n} tracks in library" % root.track-count);
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            horizontal-alignment: left;
+            overflow: elide;
+        }
+    }
+}

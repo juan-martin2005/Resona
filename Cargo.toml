@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop",
+    "crates/core",
+    "crates/audio-engine",
+    "crates/library-db",
+]
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Resona Contributors"]
+description = "Reproductor de música nativo multiplataforma escrito en Rust y Slint"
+
+[workspace.dependencies]
+resona-core = { path = "crates/core" }
+resona-audio-engine = { path = "crates/audio-engine" }
+resona-library-db = { path = "crates/library-db" }
+
+anyhow = "1.0.105"
+blake3 = { version = "1.8.9", default-features = false, features = ["std", "pure"] }
+crossbeam-channel = "0.5.17"
+directories = "6.0.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+lofty = "0.26.0"
+material-colors = { version = "0.5.0", features = ["std", "quantize"] }
+notify = "9.0.1"
+raw-window-handle = "0.6.2"
+rfd = "0.18.0"
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-all"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+slint = { version = "1.19.1", features = ["raw-window-handle-06"] }
+slint-build = "1.19.1"
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+sys-locale = "0.3.2"
+thiserror = "2.0.27"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+walkdir = "3.1.1"
+winresource = "0.1.34"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

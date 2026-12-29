@@ -1,0 +1,42 @@
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+
+export component CoverArt inherits Rectangle {
+    in property <image> source;
+    in property <bool> has-image: false;
+    in property <length> corner-radius: Theme.radius-md;
+    in property <length> glyph-size: 20px;
+
+    border-radius: root.corner-radius;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+    background: @linear-gradient(135deg, Theme.cover-placeholder-start 0%, Theme.cover-placeholder-end 100%);
+
+    animate background, border-color {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    if root.has-image: Image {
+        width: 100%;
+        height: 100%;
+        source: root.source;
+        image-fit: cover;
+    }
+
+    if !root.has-image: Image {
+        width: root.glyph-size;
+        height: root.glyph-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: Icons.music;
+        image-fit: contain;
+        colorize: Theme.text-muted;
+
+        animate colorize {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+    }
+}

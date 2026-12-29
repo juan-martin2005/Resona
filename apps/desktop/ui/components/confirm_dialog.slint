@@ -1,0 +1,134 @@
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { IconButton } from "icon_button.slint";
+
+export component ConfirmDialog inherits Rectangle {
+    in property <bool> is-open: false;
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> confirm-label: @tr("Delete");
+    in property <string> cancel-label: @tr("Cancel");
+    callback confirmed();
+    callback cancelled();
+
+    visible: root.is-open;
+    background: Theme.modal-backdrop;
+
+    // Clic fuera de la tarjeta cancela
+    TouchArea {
+        clicked => { root.cancelled(); }
+    }
+
+    Rectangle {
+        width: 400px;
+        height: content.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        clip: true;
+
+        animate background, border-color {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+
+        // Absorber clics internos para no cerrar el diálogo
+        TouchArea {}
+
+        content := VerticalLayout {
+            padding: Theme.space-md;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.title;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-md;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    icon-size: 16px;
+                    icon: Icons.x;
+                    clicked => { root.cancelled(); }
+                }
+            }
+
+            Text {
+                text: root.message;
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                padding-top: Theme.space-xs;
+                spacing: Theme.space-xs;
+                alignment: end;
+
+                Rectangle {
+                    height: 34px;
+                    border-radius: Theme.radius-sm;
+                    background: cancel-touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+
+                        Text {
+                            text: root.cancel-label;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    cancel-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.cancelled(); }
+                    }
+                }
+
+                Rectangle {
+                    height: 34px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.error-bg;
+                    border-width: 1px;
+                    border-color: Theme.error-border;
+                    opacity: confirm-touch.has-hover ? 1.0 : 0.88;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+
+                        Text {
+                            text: root.confirm-label;
+                            color: Theme.error-text;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    confirm-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.confirmed(); }
+                    }
+                }
+            }
+        }
+    }
+}

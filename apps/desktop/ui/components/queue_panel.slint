@@ -1,0 +1,269 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { IconButton } from "icon_button.slint";
+
+export struct QueueItem {
+    queue-index: int,
+    title: string,
+    artist: string,
+    duration: string,
+    is-current: bool,
+}
+
+component QueueActionBtn inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 22px;
+    height: 22px;
+    border-radius: Theme.radius-sm;
+    background: t.has-hover ? Theme.bg-surface-elevated : Colors.transparent;
+
+    Text {
+        text: root.glyph;
+        color: t.has-hover
+            ? (root.danger ? Theme.error-text : Theme.accent)
+            : Theme.text-muted;
+        font-size: Theme.font-xs;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component QueueRowView inherits Rectangle {
+    in property <QueueItem> item;
+    callback jump-to(int);
+    callback move-up(int);
+    callback move-down(int);
+    callback remove-item(int);
+
+    height: 54px;
+    border-radius: Theme.radius-sm;
+    background: root.item.is-current
+        ? Theme.accent-soft
+        : (info-touch.has-hover ? Theme.bg-surface-hover : Colors.transparent);
+
+    animate background {
+        duration: 140ms;
+        easing: ease-in-out;
+    }
+
+    // TouchAreas estrictamente hermanos (no solapados) para evitar panics al actualizar la cola
+    HorizontalLayout {
+        padding-left: Theme.space-xs;
+        padding-right: Theme.space-xs;
+        spacing: 4px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 110px;
+            preferred-width: 0px;
+            background: Colors.transparent;
+
+            info-touch := TouchArea {
+                mouse-cursor: pointer;
+                double-clicked => {
+                    root.jump-to(root.item.queue-index);
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+
+                Rectangle {
+                    width: 14px;
+                    background: Colors.transparent;
+
+                    if root.item.is-current: Image {
+                        width: 12px;
+                        height: 12px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: Icons.play;
+                        image-fit: contain;
+                        colorize: Theme.accent;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.item.title;
+                        color: root.item.is-current ? Theme.accent : Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: root.item.is-current ? 600 : 500;
+                        horizontal-alignment: left;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.item.artist;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: left;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    width: 36px;
+                    text: root.item.duration;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            width: 72px;
+            spacing: 2px;
+            alignment: end;
+
+            QueueActionBtn {
+                y: (parent.height - self.height) / 2;
+                glyph: "↑";
+                clicked => { root.move-up(root.item.queue-index); }
+            }
+
+            QueueActionBtn {
+                y: (parent.height - self.height) / 2;
+                glyph: "↓";
+                clicked => { root.move-down(root.item.queue-index); }
+            }
+
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 22px;
+                icon-size: 13px;
+                icon: Icons.x;
+                danger: true;
+                clicked => { root.remove-item(root.item.queue-index); }
+            }
+        }
+    }
+}
+
+export component QueuePanel inherits Rectangle {
+    in property <bool> is-open: false;
+    in property <[QueueItem]> items;
+    callback jump-to(int);
+    callback move-up(int);
+    callback move-down(int);
+    callback remove-item(int);
+    callback clear-queue();
+    callback close-clicked();
+
+    // Mantener siempre montado para evitar destruir widgets durante eventos de puntero
+    width: root.is-open ? 300px : 0px;
+    visible: root.is-open;
+    background: Theme.bg-sidebar;
+    border-radius: Theme.radius-lg;
+    border-width: root.is-open ? 1px : 0px;
+    border-color: Theme.border-subtle;
+    clip: true;
+
+    animate background, border-color {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    VerticalLayout {
+        padding: Theme.space-md;
+        spacing: Theme.space-sm;
+
+        HorizontalLayout {
+            spacing: Theme.space-xs;
+
+            Text {
+                horizontal-stretch: 1;
+                text: @tr("Queue ({})", root.items.length);
+                color: Theme.text-primary;
+                font-size: Theme.font-md;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                height: 26px;
+                border-radius: Theme.radius-sm;
+                background: clear-touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface-elevated;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: @tr("Clear");
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                    }
+                }
+
+                clear-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.clear-queue(); }
+                }
+            }
+
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 26px;
+                icon-size: 14px;
+                icon: Icons.x;
+                clicked => { root.close-clicked(); }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-subtle;
+        }
+
+        // ListView siempre montado; el texto vacío se superpone sin destruir el ListView
+        Rectangle {
+            vertical-stretch: 1;
+            background: Colors.transparent;
+            clip: true;
+
+            ListView {
+                width: 100%;
+                height: 100%;
+
+                for item in root.items: QueueRowView {
+                    item: item;
+                    jump-to(idx) => { root.jump-to(idx); }
+                    move-up(idx) => { root.move-up(idx); }
+                    move-down(idx) => { root.move-down(idx); }
+                    remove-item(idx) => { root.remove-item(idx); }
+                }
+            }
+
+            if root.items.length == 0: Text {
+                width: 100%;
+                height: 100%;
+                text: @tr("The queue is empty.\nDouble-click a song or use Play next to add it here.");
+                color: Theme.text-muted;
+                font-size: Theme.font-sm;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

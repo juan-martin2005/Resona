@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Resona
+GenericName=Music Player
+Comment=Native cross-platform music player
+Comment[es]=Reproductor de música nativo multiplataforma
+Exec=resona
+Icon=resona
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=resona
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/wav;audio/mp4;audio/aac;audio/opus;

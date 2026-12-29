@@ -1,0 +1,119 @@
+import { Theme } from "../theme.slint";
+
+export component EmptyState inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> description;
+    in property <string> action-label: "";
+    in property <image> action-icon;
+    in property <bool> has-action-icon: false;
+    callback action-clicked();
+
+    background: Colors.transparent;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: Theme.space-sm;
+        padding: Theme.space-lg;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 56px;
+                height: 56px;
+                border-radius: Theme.radius-pill;
+                background: Theme.bg-surface-elevated;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                animate background, border-color {
+                    duration: Theme.theme-transition;
+                    easing: ease-in-out;
+                }
+
+                Image {
+                    width: 26px;
+                    height: 26px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: root.icon;
+                    image-fit: contain;
+                    colorize: Theme.text-muted;
+
+                    animate colorize {
+                        duration: Theme.theme-transition;
+                        easing: ease-in-out;
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-size: Theme.font-md;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+
+            Text {
+                horizontal-stretch: 1;
+                max-width: 440px;
+                text: root.description;
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.action-label != "": HorizontalLayout {
+            alignment: center;
+            padding-top: Theme.space-xs;
+
+            Rectangle {
+                height: 34px;
+                border-radius: Theme.radius-pill;
+                background: action-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                animate background {
+                    duration: Theme.theme-transition;
+                    easing: ease-in-out;
+                }
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 16px;
+                    spacing: 6px;
+
+                    if root.has-action-icon: Image {
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
+                        source: root.action-icon;
+                        image-fit: contain;
+                        colorize: Theme.on-accent;
+                    }
+
+                    Text {
+                        text: root.action-label;
+                        color: Theme.on-accent;
+                        font-size: Theme.font-sm;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+
+                action-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action-clicked(); }
+                }
+            }
+        }
+    }
+}
