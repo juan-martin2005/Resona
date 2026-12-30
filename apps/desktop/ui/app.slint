@@ -303,6 +303,47 @@ component LangOptionChip inherits Rectangle {
     }
 }
 
+component AddFolderPillButton inherits Rectangle {
+    callback clicked();
+
+    height: 34px;
+    border-radius: Theme.radius-pill;
+    background: touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+    animate background {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 6px;
+
+        Image {
+            width: 15px;
+            height: 15px;
+            y: (parent.height - self.height) / 2;
+            source: Icons.folder-plus;
+            image-fit: contain;
+            colorize: Theme.on-accent;
+        }
+
+        Text {
+            text: @tr("Add folder");
+            color: Theme.on-accent;
+            font-size: Theme.font-sm;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component AppWindow inherits Window {
     in property <string> active-section: "songs";
     in property <string> section-title: @tr("Songs");
@@ -1656,44 +1697,9 @@ export component AppWindow inherits Window {
                                             background: Colors.transparent;
                                         }
 
-                                        Rectangle {
-                                            height: 28px;
+                                        if root.folders.length > 0: AddFolderPillButton {
                                             y: (parent.height - self.height) / 2;
-                                            border-radius: Theme.radius-sm;
-                                            background: settings-add-folder-touch.has-hover ? Theme.accent-hover : Theme.accent;
-
-                                            animate background {
-                                                duration: Theme.theme-transition;
-                                                easing: ease-in-out;
-                                            }
-
-                                            HorizontalLayout {
-                                                padding-left: 10px;
-                                                padding-right: 12px;
-                                                spacing: 6px;
-
-                                                Image {
-                                                    width: 14px;
-                                                    height: 14px;
-                                                    y: (parent.height - self.height) / 2;
-                                                    source: Icons.folder-plus;
-                                                    image-fit: contain;
-                                                    colorize: Theme.on-accent;
-                                                }
-
-                                                Text {
-                                                    text: @tr("Add folder");
-                                                    color: Theme.on-accent;
-                                                    font-size: Theme.font-xs;
-                                                    font-weight: 600;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-
-                                            settings-add-folder-touch := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.add-folder-clicked(); }
-                                            }
+                                            clicked => { root.add-folder-clicked(); }
                                         }
 
                                         if root.folders.length > 0 || root.library-track-count > 0: Rectangle {
@@ -1724,11 +1730,23 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if root.folders.length == 0: Text {
-                                        text: @tr("No folders added yet. Click \"Add folder\" above to index a music folder.");
-                                        color: Theme.text-muted;
-                                        font-size: Theme.font-sm;
-                                        wrap: word-wrap;
+                                    if root.folders.length == 0: HorizontalLayout {
+                                        spacing: Theme.space-md;
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            preferred-width: 0px;
+                                            text: @tr("No folders added yet. Click \"Add folder\" to index a music folder.");
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-sm;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+
+                                        AddFolderPillButton {
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => { root.add-folder-clicked(); }
+                                        }
                                     }
 
                                     for folder in root.folders: FolderRow {

@@ -318,8 +318,8 @@ msgstr "Carpetas de la biblioteca"
 msgid "Scans your folders for audio metadata and cover art,\nkeeping your library synced without modifying files."
 msgstr "Escanea tus carpetas para leer metadatos y carátulas,\nsincronizando tu biblioteca sin modificar tus archivos."
 
-msgid "No folders added yet. Click \"Add folder\" above to index a music folder."
-msgstr "Aún no has añadido carpetas. Pulsa «Agregar carpeta» arriba para indexar una carpeta de música."
+msgid "No folders added yet. Click \"Add folder\" to index a music folder."
+msgstr "Aún no has añadido carpetas. Pulsa «Agregar carpeta» para indexar una carpeta de música."
 
 msgid "About"
 msgstr "Acerca de"
