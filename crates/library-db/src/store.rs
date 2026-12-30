@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,6 +7,7 @@ use resona_core::{
     Album, ArtistSummary, Playlist, RepeatMode, SessionState, SortDirection, Track, TrackSortField,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use tracing::warn;
 
 use crate::LibraryError;
 use crate::schema::{configure_connection, migrate, read_user_version};
@@ -44,6 +46,12 @@ pub struct ScannedTrack {
     pub artwork_hash: Option<String>,
 }
 
+/// Información devuelta cuando una base SQLite corrupta se respalda y recrea.
+#[derive(Debug, Clone)]
+pub struct DatabaseRecovery {
+    pub backup_path: PathBuf,
+}
+
 /// Almacén persistente SQLite (modo WAL + FTS5) para la biblioteca musical local.
 pub struct LibraryStore {
     conn: Connection,
@@ -60,6 +68,67 @@ impl LibraryStore {
         Ok(Self { conn })
     }
 
+    /// Abre la base de datos verificando su integridad; solo si está corrupta,
+    /// respalda `library.db` (+ `-wal` y `-shm`) con marca temporal y crea una nueva.
+    pub fn open_or_recover(path: &Path) -> Result<(Self, Option<DatabaseRecovery>), LibraryError> {
+        enum OpenOutcome {
+            Ok(LibraryStore),
+            Corrupt(String),
+            Fatal(LibraryError),
+        }
+
+        // Si el archivo ya existe como fichero regular y no empieza con la cabecera SQLite,
+        // respaldarlo junto a `-wal`/`-shm` antes de abrirlo para que SQLite no elimine los auxiliares.
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.is_file()
+            && meta.len() > 0
+            && !has_sqlite_header(path)?
+        {
+            warn!(path = %path.display(), "Cabecera SQLite inválida; creando respaldo y base nueva");
+            let backup_path = backup_corrupt_database_files(path)?;
+            let fresh = Self::open(path)?;
+            return Ok((fresh, Some(DatabaseRecovery { backup_path })));
+        }
+
+        let outcome = match Self::open(path) {
+            Ok(store) => {
+                let check_res: rusqlite::Result<String> =
+                    store
+                        .conn
+                        .query_row("PRAGMA quick_check(1);", [], |row| row.get(0));
+                match check_res {
+                    Ok(status) if status.eq_ignore_ascii_case("ok") => OpenOutcome::Ok(store),
+                    Ok(detail) => {
+                        drop(store);
+                        OpenOutcome::Corrupt(format!("quick_check devolvió '{detail}'"))
+                    }
+                    Err(err) => {
+                        let lib_err = LibraryError::Sqlite(err);
+                        drop(store);
+                        if lib_err.is_corrupt_database() {
+                            OpenOutcome::Corrupt(lib_err.to_string())
+                        } else {
+                            OpenOutcome::Fatal(lib_err)
+                        }
+                    }
+                }
+            }
+            Err(err) if err.is_corrupt_database() => OpenOutcome::Corrupt(err.to_string()),
+            Err(err) => OpenOutcome::Fatal(err),
+        };
+
+        match outcome {
+            OpenOutcome::Ok(store) => Ok((store, None)),
+            OpenOutcome::Fatal(err) => Err(err),
+            OpenOutcome::Corrupt(reason) => {
+                warn!(path = %path.display(), %reason, "Base SQLite corrupta; creando respaldo y base nueva");
+                let backup_path = backup_corrupt_database_files(path)?;
+                let fresh = Self::open(path)?;
+                Ok((fresh, Some(DatabaseRecovery { backup_path })))
+            }
+        }
+    }
+
     /// Abre una base SQLite en memoria con los mismos pragmas, migraciones y FTS5.
     pub fn open_in_memory() -> Result<Self, LibraryError> {
         let mut conn = Connection::open_in_memory()?;
@@ -72,8 +141,26 @@ impl LibraryStore {
         read_user_version(&self.conn)
     }
 
+    /// Cuenta rápidamente el total de pistas sin cargar ni ordenar filas.
+    pub fn count_tracks(&self) -> Result<usize, LibraryError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn list_tracks(&self) -> Result<Vec<Track>, LibraryError> {
         self.list_tracks_sorted(TrackSortField::Title, SortDirection::Asc)
+    }
+
+    /// Lista todas las pistas cuya ruta pertenece a `folder` (incluyendo subcarpetas).
+    pub fn list_tracks_in_folder(&self, folder: &Path) -> Result<Vec<Track>, LibraryError> {
+        let prefix = folder_prefix(folder);
+        let tracks = self.list_tracks()?;
+        Ok(tracks
+            .into_iter()
+            .filter(|track| normalize_for_prefix(&track.path).starts_with(&prefix))
+            .collect())
     }
 
     /// Lista todas las pistas ordenadas usando consultas estáticas seguras.
@@ -139,16 +226,12 @@ impl LibraryStore {
 
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], map_track_row)?;
-        let mut tracks = Vec::new();
-        for row in rows {
-            tracks.push(row?);
-        }
-        Ok(tracks)
+        collect_track_rows(rows)
     }
 
     pub fn find_track_by_path(&self, path: &Path) -> Result<Option<Track>, LibraryError> {
         let path_str = path.to_string_lossy().into_owned();
-        let track = self
+        let res = self
             .conn
             .query_row(
                 "SELECT id, file_path, title, artist, album, album_artist,
@@ -159,8 +242,15 @@ impl LibraryStore {
                 params![path_str],
                 map_track_row,
             )
-            .optional()?;
-        Ok(track)
+            .optional();
+        match res {
+            Ok(track) => Ok(track),
+            Err(err) if is_row_conversion_error(&err) => {
+                warn!(path = %path.display(), %err, "Fila de pista corrupta omitida");
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Búsqueda instantánea por prefijo sobre `tracks_fts` (título, artista, álbum y album_artist).
@@ -179,11 +269,7 @@ impl LibraryStore {
         )?;
 
         let rows = stmt.query_map(params![fts_query], map_track_row)?;
-        let mut tracks = Vec::new();
-        for row in rows {
-            tracks.push(row?);
-        }
-        Ok(tracks)
+        collect_track_rows(rows)
     }
 
     /// Agrupa la biblioteca por álbum para la vista de cuadrícula.
@@ -210,7 +296,59 @@ impl LibraryStore {
 
         let mut albums = Vec::new();
         for row in rows {
-            albums.push(row?);
+            match row {
+                Ok(album) => albums.push(album),
+                Err(err) if is_row_conversion_error(&err) => {
+                    warn!(%err, "Fila de álbum corrupta omitida");
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(albums)
+    }
+
+    /// Búsqueda instantánea de álbumes por nombre de álbum o artista usando `tracks_fts`,
+    /// conservando el conteo total de pistas de cada álbum coincidente.
+    pub fn search_albums(&self, raw_query: &str) -> Result<Vec<Album>, LibraryError> {
+        let Some(fts_query) = build_album_fts_query(raw_query) else {
+            return self.list_albums();
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(NULLIF(TRIM(t.album), ''), ?1) AS album_name,
+                    MAX(COALESCE(NULLIF(TRIM(t.album_artist), ''), NULLIF(TRIM(t.artist), ''))) AS artist_name,
+                    COUNT(*) AS track_count,
+                    MAX(t.artwork_hash) AS artwork_hash
+             FROM tracks t
+             WHERE LOWER(COALESCE(NULLIF(TRIM(t.album), ''), ?1)) IN (
+                 SELECT DISTINCT LOWER(COALESCE(NULLIF(TRIM(m.album), ''), ?1))
+                 FROM tracks_fts
+                 JOIN tracks m ON m.id = tracks_fts.rowid
+                 WHERE tracks_fts MATCH ?2
+             )
+             GROUP BY album_name COLLATE NOCASE
+             ORDER BY album_name COLLATE NOCASE ASC",
+        )?;
+
+        let rows = stmt.query_map(params![UNKNOWN_ALBUM, fts_query], |row| {
+            let track_count: i64 = row.get(2)?;
+            Ok(Album {
+                title: row.get(0)?,
+                artist: row.get(1)?,
+                track_count: track_count.max(0) as u32,
+                artwork_hash: row.get(3)?,
+            })
+        })?;
+
+        let mut albums = Vec::new();
+        for row in rows {
+            match row {
+                Ok(album) => albums.push(album),
+                Err(err) if is_row_conversion_error(&err) => {
+                    warn!(%err, "Fila de álbum corrupta omitida");
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         Ok(albums)
     }
@@ -225,11 +363,7 @@ impl LibraryStore {
         )?;
 
         let rows = stmt.query_map(params![UNKNOWN_ALBUM, album_title], map_track_row)?;
-        let mut tracks = Vec::new();
-        for row in rows {
-            tracks.push(row?);
-        }
-        Ok(tracks)
+        collect_track_rows(rows)
     }
 
     /// Agrupa la biblioteca por artista.
@@ -257,7 +391,60 @@ impl LibraryStore {
 
         let mut artists = Vec::new();
         for row in rows {
-            artists.push(row?);
+            match row {
+                Ok(artist) => artists.push(artist),
+                Err(err) if is_row_conversion_error(&err) => {
+                    warn!(%err, "Fila de artista corrupta omitida");
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(artists)
+    }
+
+    /// Búsqueda instantánea de artistas usando `tracks_fts`, conservando el conteo total
+    /// de pistas y álbumes de cada artista coincidente.
+    pub fn search_artists(&self, raw_query: &str) -> Result<Vec<ArtistSummary>, LibraryError> {
+        let Some(fts_query) = build_artist_fts_query(raw_query) else {
+            return self.list_artists();
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(NULLIF(TRIM(t.artist), ''), ?1) AS artist_name,
+                    COUNT(*) AS track_count,
+                    COUNT(DISTINCT COALESCE(NULLIF(TRIM(t.album), ''), ?2) COLLATE NOCASE) AS album_count,
+                    MAX(t.artwork_hash) AS artwork_hash
+             FROM tracks t
+             WHERE LOWER(COALESCE(NULLIF(TRIM(t.artist), ''), ?1)) IN (
+                 SELECT DISTINCT LOWER(COALESCE(NULLIF(TRIM(m.artist), ''), ?1))
+                 FROM tracks_fts
+                 JOIN tracks m ON m.id = tracks_fts.rowid
+                 WHERE tracks_fts MATCH ?3
+             )
+             GROUP BY artist_name COLLATE NOCASE
+             ORDER BY artist_name COLLATE NOCASE ASC",
+        )?;
+
+        let rows = stmt.query_map(params![UNKNOWN_ARTIST, UNKNOWN_ALBUM, fts_query], |row| {
+            let track_count: i64 = row.get(1)?;
+            let album_count: i64 = row.get(2)?;
+            Ok(ArtistSummary {
+                name: row.get(0)?,
+                track_count: track_count.max(0) as u32,
+                album_count: album_count.max(0) as u32,
+                artwork_hash: row.get(3)?,
+            })
+        })?;
+
+        let mut artists = Vec::new();
+        for row in rows {
+            match row {
+                Ok(artist) => artists.push(artist),
+                Err(err) if is_row_conversion_error(&err) => {
+                    warn!(%err, "Fila de artista corrupta omitida");
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         Ok(artists)
     }
@@ -274,11 +461,7 @@ impl LibraryStore {
         )?;
 
         let rows = stmt.query_map(params![UNKNOWN_ARTIST, artist_name], map_track_row)?;
-        let mut tracks = Vec::new();
-        for row in rows {
-            tracks.push(row?);
-        }
-        Ok(tracks)
+        collect_track_rows(rows)
     }
 
     /// Mapa en memoria `(ruta -> tamaño, fecha_modificación)` para escaneo incremental O(1).
@@ -354,18 +537,108 @@ impl LibraryStore {
         Ok(records.len())
     }
 
+    /// Inserta o actualiza un lote solo si `folder` sigue registrada en `library_folders`,
+    /// comprobándolo dentro de la misma transacción `IMMEDIATE`.
+    /// Devuelve `(filas_escritas, carpeta_sigue_registrada)`.
+    pub fn upsert_batch_if_folder_registered(
+        &mut self,
+        folder: &Path,
+        records: &[ScannedTrack],
+    ) -> Result<(usize, bool), LibraryError> {
+        let target = normalize_for_prefix(folder);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let registered = {
+            let mut stmt = tx.prepare("SELECT path FROM library_folders")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut found = false;
+            for row in rows {
+                if normalize_for_prefix(Path::new(&row?)) == target {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        if !registered {
+            tx.commit()?;
+            return Ok((0, false));
+        }
+
+        if !records.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO tracks (
+                    file_path, file_size, modified_at, title, artist,
+                    album, album_artist, track_number, duration_ms, artwork_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(file_path) DO UPDATE SET
+                    file_size    = excluded.file_size,
+                    modified_at  = excluded.modified_at,
+                    title        = excluded.title,
+                    artist       = excluded.artist,
+                    album        = excluded.album,
+                    album_artist = excluded.album_artist,
+                    track_number = excluded.track_number,
+                    duration_ms  = excluded.duration_ms,
+                    artwork_hash = excluded.artwork_hash",
+            )?;
+
+            for record in records {
+                stmt.execute(params![
+                    record.file_path,
+                    record.file_size as i64,
+                    record.modified_at,
+                    record.title,
+                    record.artist,
+                    record.album,
+                    record.album_artist,
+                    record.track_number.map(i64::from),
+                    record.duration_ms as i64,
+                    record.artwork_hash,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok((records.len(), true))
+    }
+
+    pub fn is_folder_registered(&self, folder: &Path) -> Result<bool, LibraryError> {
+        let target = normalize_for_prefix(folder);
+        let mut stmt = self.conn.prepare("SELECT path FROM library_folders")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            if normalize_for_prefix(Path::new(&row?)) == target {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Elimina registros bajo `root_folder` cuyos archivos ya no existen en disco.
     pub fn remove_missing_in_folder(
         &mut self,
         root_folder: &Path,
         seen_paths: &HashSet<String>,
     ) -> Result<usize, LibraryError> {
-        let prefix = normalize_for_prefix(root_folder);
-        let prefix_with_sep = if prefix.ends_with('/') {
-            prefix
-        } else {
-            format!("{prefix}/")
-        };
+        self.remove_missing_in_folder_excluding(root_folder, seen_paths, &[])
+    }
+
+    /// Elimina registros bajo `root_folder` ausentes en `seen_paths`, omitiendo cualquier ruta
+    /// protegida (por ejemplo, subcarpetas que fallaron al leerse durante el escaneo).
+    pub fn remove_missing_in_folder_excluding(
+        &mut self,
+        root_folder: &Path,
+        seen_paths: &HashSet<String>,
+        protected_paths: &[PathBuf],
+    ) -> Result<usize, LibraryError> {
+        let prefix_with_sep = folder_prefix(root_folder);
+        let protected: Vec<(String, String)> = protected_paths
+            .iter()
+            .map(|p| (normalize_for_prefix(p), folder_prefix(p)))
+            .collect();
 
         let existing_ids: Vec<(i64, String)> = {
             let mut stmt = self.conn.prepare("SELECT id, file_path FROM tracks")?;
@@ -381,7 +654,13 @@ impl LibraryStore {
             .into_iter()
             .filter_map(|(id, path)| {
                 let normalized = normalize_for_prefix(Path::new(&path));
-                if normalized.starts_with(&prefix_with_sep) && !seen_paths.contains(&path) {
+                let is_protected = protected
+                    .iter()
+                    .any(|(exact, prefix)| normalized == *exact || normalized.starts_with(prefix));
+                if normalized.starts_with(&prefix_with_sep)
+                    && !seen_paths.contains(&path)
+                    && !is_protected
+                {
                     Some(id)
                 } else {
                     None
@@ -425,6 +704,38 @@ impl LibraryStore {
         }
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// Actualiza `file_path` conservando `tracks.id`, favoritos y posiciones en playlists.
+    /// Omite cualquier renombrado cuyo destino ya exista en la base.
+    pub fn rename_track_paths(
+        &mut self,
+        renames: &[(String, String)],
+    ) -> Result<usize, LibraryError> {
+        if renames.is_empty() {
+            return Ok(0);
+        }
+
+        let mut renamed = 0usize;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE tracks
+                 SET file_path = ?1
+                 WHERE file_path = ?2
+                   AND NOT EXISTS (SELECT 1 FROM tracks WHERE file_path = ?1)",
+            )?;
+            for (old_path, new_path) in renames {
+                if old_path == new_path {
+                    continue;
+                }
+                renamed += stmt.execute(params![new_path, old_path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(renamed)
     }
 
     // ---- Carpetas persistidas ----
@@ -636,11 +947,7 @@ impl LibraryStore {
         )?;
 
         let rows = stmt.query_map(params![playlist_id], map_track_row)?;
-        let mut tracks = Vec::new();
-        for row in rows {
-            tracks.push(row?);
-        }
-        Ok(tracks)
+        collect_track_rows(rows)
     }
 
     // ---- Favoritos ----
@@ -664,11 +971,7 @@ impl LibraryStore {
              ORDER BY t.title COLLATE NOCASE ASC, t.id ASC",
         )?;
         let rows = stmt.query_map([], map_track_row)?;
-        let mut tracks = Vec::new();
-        for row in rows {
-            tracks.push(row?);
-        }
-        Ok(tracks)
+        collect_track_rows(rows)
     }
 
     pub fn set_favorite_track(
@@ -821,6 +1124,72 @@ impl LibraryStore {
     }
 }
 
+fn has_sqlite_header(path: &Path) -> Result<bool, LibraryError> {
+    use std::io::Read;
+
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 16];
+    let n = file.read(&mut header)?;
+    Ok(n == 16 && &header == SQLITE_MAGIC)
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn backup_corrupt_database_files(path: &Path) -> Result<PathBuf, LibraryError> {
+    let ts = unix_now_secs();
+    let base_backup = append_os_suffix(path, &format!(".corrupt-{ts}.bak"));
+    let mut backup_path = base_backup.clone();
+    let mut counter = 1u32;
+    while backup_path.exists() {
+        backup_path = append_os_suffix(path, &format!(".corrupt-{ts}-{counter}.bak"));
+        counter = counter.saturating_add(1);
+    }
+
+    std::fs::rename(path, &backup_path)?;
+    for suffix in ["-wal", "-shm"] {
+        let src = append_os_suffix(path, suffix);
+        if src.exists() {
+            let dst = append_os_suffix(&backup_path, suffix);
+            if let Err(err) = std::fs::rename(&src, &dst) {
+                warn!(src = %src.display(), dst = %dst.display(), %err, "No se pudo mover archivo auxiliar SQLite");
+            }
+        }
+    }
+
+    Ok(backup_path)
+}
+
+fn is_row_conversion_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+fn collect_track_rows<I>(rows: I) -> Result<Vec<Track>, LibraryError>
+where
+    I: IntoIterator<Item = rusqlite::Result<Track>>,
+{
+    let mut tracks = Vec::new();
+    for row in rows {
+        match row {
+            Ok(track) => tracks.push(track),
+            Err(err) if is_row_conversion_error(&err) => {
+                warn!(%err, "Fila de pista corrupta omitida");
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(tracks)
+}
+
 fn map_track_row(row: &Row<'_>) -> rusqlite::Result<Track> {
     let path: String = row.get(1)?;
     let track_number: Option<i64> = row.get(6)?;
@@ -854,7 +1223,37 @@ fn build_fts_query(raw: &str) -> Option<String> {
     }
 }
 
-fn normalize_for_prefix(path: &Path) -> String {
+fn build_album_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|part| part.replace(['"', '*'], ""))
+        .filter(|token| !token.is_empty())
+        .map(|token| format!("{{album artist album_artist}} : \"{token}\"*"))
+        .collect();
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+fn build_artist_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|part| part.replace(['"', '*'], ""))
+        .filter(|token| !token.is_empty())
+        .map(|token| format!("artist : \"{token}\"*"))
+        .collect();
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+pub(crate) fn normalize_for_prefix(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
         raw.to_ascii_lowercase()
@@ -863,13 +1262,53 @@ fn normalize_for_prefix(path: &Path) -> String {
     }
 }
 
-fn folder_prefix(folder: &Path) -> String {
+pub(crate) fn folder_prefix(folder: &Path) -> String {
     let normalized = normalize_for_prefix(folder);
     if normalized.ends_with('/') {
         normalized
     } else {
         format!("{normalized}/")
     }
+}
+
+/// Empareja rutas ausentes con rutas nuevas únicamente cuando el par `(tamaño, mtime)`
+/// es único en ambos lados. Nunca adivina cuando hay copias idénticas.
+pub(crate) fn match_unique_renames(
+    missing: &[(String, FileStamp)],
+    added: &[(String, FileStamp)],
+) -> Vec<(String, String)> {
+    let mut missing_by_stamp: HashMap<(u64, i64), Vec<&str>> = HashMap::new();
+    for (path, stamp) in missing {
+        missing_by_stamp
+            .entry((stamp.file_size, stamp.modified_at))
+            .or_default()
+            .push(path.as_str());
+    }
+
+    let mut added_by_stamp: HashMap<(u64, i64), Vec<&str>> = HashMap::new();
+    for (path, stamp) in added {
+        added_by_stamp
+            .entry((stamp.file_size, stamp.modified_at))
+            .or_default()
+            .push(path.as_str());
+    }
+
+    let mut pairs = Vec::new();
+    for (stamp, missing_paths) in missing_by_stamp {
+        if missing_paths.len() != 1 {
+            continue;
+        }
+        if let Some(added_paths) = added_by_stamp.get(&stamp)
+            && added_paths.len() == 1
+        {
+            let old_path = missing_paths[0];
+            let new_path = added_paths[0];
+            if old_path != new_path {
+                pairs.push((old_path.to_owned(), new_path.to_owned()));
+            }
+        }
+    }
+    pairs
 }
 
 fn unix_now_secs() -> i64 {

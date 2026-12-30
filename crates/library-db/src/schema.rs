@@ -21,6 +21,12 @@ pub(crate) fn read_user_version(conn: &Connection) -> Result<i32, LibraryError> 
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), LibraryError> {
     let version = read_user_version(conn)?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(LibraryError::UnsupportedSchemaVersion {
+            found: version,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
     if version < 1 {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(

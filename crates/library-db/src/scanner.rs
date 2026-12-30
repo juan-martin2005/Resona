@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,19 +10,23 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
+use resona_core::Track;
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
 use crate::LibraryError;
 use crate::artwork::ArtworkCache;
 use crate::paths::LibraryPaths;
-use crate::store::{LibraryStore, ScannedTrack};
+use crate::store::{
+    FileStamp, LibraryStore, ScannedTrack, folder_prefix, match_unique_renames,
+    normalize_for_prefix,
+};
 
 /// Tamaño de transacción por lote al indexar carpetas grandes.
 pub const SCAN_BATCH_SIZE: usize = 300;
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "ogg", "wav", "m4a", "aac", "opus", "aiff", "alac",
+    "mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "aiff", "alac",
 ];
 
 /// Estadísticas incrementales de un escaneo de carpeta.
@@ -39,6 +45,7 @@ pub struct ScanProgress {
 pub enum ScanEvent {
     Progress(ScanProgress),
     Completed(ScanProgress),
+    Cancelled(ScanProgress),
     Failed(String),
 }
 
@@ -135,6 +142,19 @@ fn extract_track(
     })
 }
 
+/// Extrae metadatos y portada de un único archivo de audio y lo persiste en SQLite.
+pub fn import_single_file(
+    store: &mut LibraryStore,
+    artwork_cache: &ArtworkCache,
+    path: &Path,
+) -> Result<Track, LibraryError> {
+    let (record, _, _) = scan_single_file(path, artwork_cache)?;
+    store.upsert_batch(&[record])?;
+    store
+        .find_track_by_path(path)?
+        .ok_or_else(|| LibraryError::Storage("Pista no encontrada tras importarla".into()))
+}
+
 /// Extrae los metadatos de un único archivo de audio para actualizaciones incrementales del watcher.
 pub(crate) fn scan_single_file(
     path: &Path,
@@ -158,20 +178,59 @@ pub fn scan_folder<F>(
     store: &mut LibraryStore,
     artwork_cache: &ArtworkCache,
     folder: &Path,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<ScanProgress, LibraryError>
 where
     F: FnMut(ScanProgress),
 {
-    let existing = store.file_index_map()?;
+    let cancel = AtomicBool::new(false);
+    let (progress, _) =
+        scan_folder_cancellable(store, artwork_cache, folder, &cancel, false, on_progress)?;
+    Ok(progress)
+}
+
+/// Escanea una carpeta comprobando cancelación cooperativa y (opcionalmente) que la carpeta
+/// siga registrada en `library_folders` dentro de cada transacción de lote.
+/// Devuelve `(resumen, fue_cancelado)`.
+pub fn scan_folder_cancellable<F>(
+    store: &mut LibraryStore,
+    artwork_cache: &ArtworkCache,
+    folder: &Path,
+    cancel: &AtomicBool,
+    require_registered: bool,
+    mut on_progress: F,
+) -> Result<(ScanProgress, bool), LibraryError>
+where
+    F: FnMut(ScanProgress),
+{
+    if cancel.load(Ordering::Acquire) {
+        return Ok((ScanProgress::default(), true));
+    }
+    if require_registered && !store.is_folder_registered(folder)? {
+        return Ok((ScanProgress::default(), true));
+    }
+
+    std::fs::read_dir(folder)?;
+
+    let mut existing = store.file_index_map()?;
     let mut progress = ScanProgress::default();
     let mut candidates = Vec::new();
+    let mut failed_paths: Vec<PathBuf> = Vec::new();
+    let mut has_unlocated_walk_error = false;
 
     for entry in WalkDir::new(folder).follow_links(false) {
+        if cancel.load(Ordering::Acquire) {
+            return Ok((progress, true));
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
                 warn!(%err, "No se pudo leer entrada durante el escaneo");
+                if let Some(path) = err.path() {
+                    failed_paths.push(path.to_path_buf());
+                } else {
+                    has_unlocated_walk_error = true;
+                }
                 continue;
             }
         };
@@ -190,11 +249,78 @@ where
     on_progress(progress.clone());
 
     let mut seen_paths = HashSet::with_capacity(candidates.len());
+    for path in &candidates {
+        seen_paths.insert(path.to_string_lossy().into_owned());
+    }
+
+    let root_prefix = folder_prefix(folder);
+    let had_existing_in_folder = existing.keys().any(|p| {
+        let path = Path::new(p);
+        normalize_for_prefix(path).starts_with(&root_prefix) && is_supported_audio(path)
+    });
+
+    let safe_to_match_missing =
+        !has_unlocated_walk_error && !(progress.discovered == 0 && had_existing_in_folder);
+    if safe_to_match_missing {
+        let protected: Vec<(String, String)> = failed_paths
+            .iter()
+            .map(|p| (normalize_for_prefix(p), folder_prefix(p)))
+            .collect();
+        let missing_in_folder: Vec<(String, FileStamp)> = existing
+            .iter()
+            .filter_map(|(path, stamp)| {
+                let normalized = normalize_for_prefix(Path::new(path));
+                let is_protected = protected
+                    .iter()
+                    .any(|(exact, prefix)| normalized == *exact || normalized.starts_with(prefix));
+                if normalized.starts_with(&root_prefix)
+                    && !seen_paths.contains(path)
+                    && !is_protected
+                {
+                    Some((path.clone(), stamp.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let added_in_folder: Vec<(String, FileStamp)> = candidates
+            .iter()
+            .filter_map(|path| {
+                let file_path = path.to_string_lossy().into_owned();
+                if existing.contains_key(&file_path) {
+                    return None;
+                }
+                let metadata = std::fs::metadata(path).ok()?;
+                Some((
+                    file_path,
+                    FileStamp {
+                        file_size: metadata.len(),
+                        modified_at: modified_timestamp(&metadata),
+                    },
+                ))
+            })
+            .collect();
+
+        let renames = match_unique_renames(&missing_in_folder, &added_in_folder);
+        if !renames.is_empty() && (!require_registered || store.is_folder_registered(folder)?) {
+            let renamed_count = store.rename_track_paths(&renames)?;
+            progress.indexed += renamed_count;
+            for (old_path, new_path) in renames {
+                if let Some(stamp) = existing.remove(&old_path) {
+                    existing.insert(new_path, stamp);
+                }
+            }
+        }
+    }
+
     let mut batch = Vec::with_capacity(SCAN_BATCH_SIZE);
 
     for path in candidates {
+        if cancel.load(Ordering::Acquire) {
+            return Ok((progress, true));
+        }
         let file_path = path.to_string_lossy().into_owned();
-        seen_paths.insert(file_path.clone());
         progress.processed += 1;
 
         let metadata = match std::fs::metadata(&path) {
@@ -225,7 +351,22 @@ where
                 batch.push(record);
                 progress.indexed += 1;
                 if batch.len() >= SCAN_BATCH_SIZE {
-                    store.upsert_batch(&batch)?;
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok((progress, true));
+                    }
+                    if require_registered {
+                        let (_, still_registered) =
+                            store.upsert_batch_if_folder_registered(folder, &batch)?;
+                        if !still_registered {
+                            info!(
+                                folder = %folder.display(),
+                                "Escaneo cancelado: la carpeta fue quitada o vaciada"
+                            );
+                            return Ok((progress, true));
+                        }
+                    } else {
+                        store.upsert_batch(&batch)?;
+                    }
                     batch.clear();
                     on_progress(progress.clone());
                 } else if progress.processed.is_multiple_of(25) {
@@ -239,12 +380,46 @@ where
         }
     }
 
+    if cancel.load(Ordering::Acquire) {
+        return Ok((progress, true));
+    }
+
     if !batch.is_empty() {
-        store.upsert_batch(&batch)?;
+        if require_registered {
+            let (_, still_registered) = store.upsert_batch_if_folder_registered(folder, &batch)?;
+            if !still_registered {
+                info!(
+                    folder = %folder.display(),
+                    "Escaneo cancelado antes del lote final: la carpeta fue quitada o vaciada"
+                );
+                return Ok((progress, true));
+            }
+        } else {
+            store.upsert_batch(&batch)?;
+        }
         batch.clear();
     }
 
-    progress.removed = store.remove_missing_in_folder(folder, &seen_paths)?;
+    if require_registered && !store.is_folder_registered(folder)? {
+        return Ok((progress, true));
+    }
+
+    if has_unlocated_walk_error {
+        warn!(
+            folder = %folder.display(),
+            "Se omitió la purga de pistas ausentes por errores de lectura sin ruta"
+        );
+        progress.removed = 0;
+    } else if progress.discovered == 0 && had_existing_in_folder {
+        warn!(
+            folder = %folder.display(),
+            "La carpeta raíz existe pero no contiene audio; no se purgan pistas existentes"
+        );
+        progress.removed = 0;
+    } else {
+        progress.removed =
+            store.remove_missing_in_folder_excluding(folder, &seen_paths, &failed_paths)?;
+    }
     on_progress(progress.clone());
 
     info!(
@@ -257,7 +432,7 @@ where
         "Escaneo incremental finalizado"
     );
 
-    Ok(progress)
+    Ok((progress, false))
 }
 
 /// Lanza un escaneo incremental en un hilo dedicado `"resona-scanner"`.
@@ -265,21 +440,41 @@ pub fn spawn_folder_scan(
     paths: LibraryPaths,
     folder: PathBuf,
 ) -> Result<Receiver<ScanEvent>, LibraryError> {
+    spawn_folder_scan_cancellable(paths, folder, Arc::new(AtomicBool::new(false)), true)
+}
+
+/// Lanza un escaneo cancelable en un hilo dedicado `"resona-scanner"`.
+pub fn spawn_folder_scan_cancellable(
+    paths: LibraryPaths,
+    folder: PathBuf,
+    cancel: Arc<AtomicBool>,
+    require_registered: bool,
+) -> Result<Receiver<ScanEvent>, LibraryError> {
     let (tx, rx) = unbounded();
 
     thread::Builder::new()
         .name("resona-scanner".into())
         .spawn(move || {
-            let result = (|| -> Result<ScanProgress, LibraryError> {
+            let result = (|| -> Result<(ScanProgress, bool), LibraryError> {
                 let mut store = LibraryStore::open(&paths.db_path)?;
                 let artwork_cache = ArtworkCache::new(paths.artwork_dir)?;
-                scan_folder(&mut store, &artwork_cache, &folder, |progress| {
-                    let _ = tx.send(ScanEvent::Progress(progress));
-                })
+                scan_folder_cancellable(
+                    &mut store,
+                    &artwork_cache,
+                    &folder,
+                    &cancel,
+                    require_registered,
+                    |progress| {
+                        let _ = tx.send(ScanEvent::Progress(progress));
+                    },
+                )
             })();
 
             match result {
-                Ok(summary) => {
+                Ok((summary, true)) => {
+                    let _ = tx.send(ScanEvent::Cancelled(summary));
+                }
+                Ok((summary, false)) => {
                     let _ = tx.send(ScanEvent::Completed(summary));
                 }
                 Err(err) => {
