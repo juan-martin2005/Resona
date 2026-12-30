@@ -111,6 +111,42 @@ impl RodioAudioEngine {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_headless() -> Result<(Self, Receiver<PlayerEvent>), AudioEngineError> {
+        let (event_tx, event_rx) = unbounded::<PlayerEvent>();
+        let shared_state = Arc::new(AtomicU8::new(STATE_STOPPED));
+        let (cmd_tx, cmd_rx) = unbounded::<PlayerCommand>();
+        let finished: WorkerFinishedSignal = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_finished = Arc::clone(&finished);
+        let worker_events = event_tx.clone();
+        let worker_state = Arc::clone(&shared_state);
+        let handle = thread::Builder::new()
+            .name("resona-audio-headless".into())
+            .spawn(move || {
+                let _guard = FinishSignalGuard(worker_finished);
+                run_audio_loop_with_backend(
+                    cmd_rx,
+                    worker_events,
+                    worker_state,
+                    RodioBackend::new_headless(),
+                );
+            })?;
+
+        Ok((
+            Self {
+                inner: Mutex::new(EngineWorker {
+                    cmd_tx,
+                    worker: Some(handle),
+                    finished,
+                    is_shutdown: false,
+                }),
+                event_tx,
+                state: shared_state,
+            },
+            event_rx,
+        ))
+    }
+
     /// Relanza el hilo de audio reutilizando el mismo canal de eventos si murió inesperadamente.
     pub fn restart(&self) -> Result<(), AudioEngineError> {
         let mut guard = self
@@ -236,8 +272,16 @@ fn run_audio_loop(
     event_tx: Sender<PlayerEvent>,
     shared_state: Arc<AtomicU8>,
 ) {
+    run_audio_loop_with_backend(cmd_rx, event_tx, shared_state, RodioBackend::new());
+}
+
+fn run_audio_loop_with_backend(
+    cmd_rx: Receiver<PlayerCommand>,
+    event_tx: Sender<PlayerEvent>,
+    shared_state: Arc<AtomicU8>,
+    backend: RodioBackend,
+) {
     info!("Hilo de audio 'resona-audio' iniciado");
-    let backend = RodioBackend::new();
     let mut machine = PlaybackMachine::new(backend, Arc::clone(&shared_state), Instant::now());
 
     loop {
@@ -800,7 +844,8 @@ mod tests {
         fs::write(&sample_b, truncated_mp3_sample_b()).expect("write sample B");
         write_valid_wav(&valid_wav, 8_000);
 
-        let (engine, event_rx) = RodioAudioEngine::spawn().expect("spawn audio engine");
+        let (engine, event_rx) =
+            RodioAudioEngine::spawn_headless().expect("spawn headless audio engine");
 
         assert!(
             engine
@@ -1176,7 +1221,8 @@ mod tests {
         let temp_path = std::env::temp_dir().join(format!("resona_valid_id3_{unique}.mp3"));
         fs::write(&temp_path, build_valid_mp3_with_id3v2_and_cover()).expect("write valid mp3");
 
-        let (engine, event_rx) = RodioAudioEngine::spawn().expect("spawn audio engine");
+        let (engine, event_rx) =
+            RodioAudioEngine::spawn_headless().expect("spawn headless audio engine");
         assert!(
             engine
                 .send_command(PlayerCommand::LoadAndPlay(temp_path.clone()))

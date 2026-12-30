@@ -242,9 +242,52 @@ impl Source for DecodedSource {
 
 type SafeDecoder = CatchUnwindSource<DecodedSource>;
 
+#[cfg(test)]
+struct HeadlessMixer {
+    mixer: rodio::mixer::Mixer,
+    stop: Arc<AtomicBool>,
+    drain: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl HeadlessMixer {
+    fn new() -> Self {
+        let (mixer, mut output) = rodio::mixer::mixer(
+            std::num::NonZeroU16::new(2).expect("nonzero channels"),
+            std::num::NonZeroU32::new(44_100).expect("nonzero sample rate"),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let drain = thread::Builder::new()
+            .name("resona-headless-mixer".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    for _ in 0..512 {
+                        let _ = output.next();
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+            .ok();
+        Self { mixer, stop, drain }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HeadlessMixer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.drain.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Backend real basado en `rodio` (feature `symphonia-all`).
 pub(crate) struct RodioBackend {
     sink: Option<rodio::MixerDeviceSink>,
+    #[cfg(test)]
+    headless_mixer: Option<HeadlessMixer>,
     player: Option<Arc<rodio::Player>>,
     output_lost: Arc<AtomicBool>,
     seek_timeout: Duration,
@@ -255,6 +298,8 @@ impl Default for RodioBackend {
     fn default() -> Self {
         Self {
             sink: None,
+            #[cfg(test)]
+            headless_mixer: None,
             player: None,
             output_lost: Arc::new(AtomicBool::new(false)),
             seek_timeout: DEFAULT_SEEK_TIMEOUT,
@@ -269,14 +314,33 @@ impl RodioBackend {
     }
 
     #[cfg(test)]
+    pub(crate) fn new_headless() -> Self {
+        Self {
+            headless_mixer: Some(HeadlessMixer::new()),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_test_player(player: Arc<rodio::Player>, seek_timeout: Duration) -> Self {
         Self {
             sink: None,
+            headless_mixer: None,
             player: Some(player),
             output_lost: Arc::new(AtomicBool::new(false)),
             seek_timeout,
             runtime_error: None,
         }
+    }
+
+    fn connect_player(&mut self) -> Result<Arc<rodio::Player>, AudioEngineError> {
+        #[cfg(test)]
+        if let Some(headless) = &self.headless_mixer {
+            return Ok(Arc::new(rodio::Player::connect_new(&headless.mixer)));
+        }
+
+        let sink = self.ensure_sink()?;
+        Ok(Arc::new(rodio::Player::connect_new(sink.mixer())))
     }
 
     fn ensure_sink(&mut self) -> Result<&rodio::MixerDeviceSink, AudioEngineError> {
@@ -423,9 +487,7 @@ impl AudioBackend for RodioBackend {
 
         // Soltar el Player previo detiene inmediatamente la pista anterior sin bloquear.
         self.player.take();
-        let sink = self.ensure_sink()?;
-
-        let player = Arc::new(rodio::Player::connect_new(sink.mixer()));
+        let player = self.connect_player()?;
         player.set_volume(volume);
         player.append(source);
         player.play();
@@ -449,9 +511,7 @@ impl AudioBackend for RodioBackend {
         let (source, duration_ms) = Self::decode_file(path, Arc::clone(&runtime_error))?;
 
         self.player.take();
-        let sink = self.ensure_sink()?;
-
-        let player = Arc::new(rodio::Player::connect_new(sink.mixer()));
+        let player = self.connect_player()?;
         player.set_volume(volume);
         player.pause();
         player.append(source);
@@ -564,5 +624,7 @@ impl AudioBackend for RodioBackend {
         self.player.take();
         self.runtime_error = None;
         self.sink.take();
+        #[cfg(test)]
+        self.headless_mixer.take();
     }
 }
