@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0-beta.1"
+  #define MyAppVersion "0.2.0-beta"
 #endif
 #ifndef MyOutputBaseFilename
   #define MyOutputBaseFilename "resona-setup"

@@ -4,7 +4,7 @@ Reproductor de música nativo multiplataforma escrito en **Rust (edición 2024)*
 
 ## Características
 
-- **Motor de audio nativo (`resona-audio-engine`):** Hilo dedicado del SO (`rodio` + `symphonia-all`) con soporte FLAC, MP3, OGG, WAV, M4A/AAC/OPUS, comunicación por canales (`crossbeam-channel`), **Silent Scrubbing**, throttling de progreso y detección de fin de pista.
+- **Motor de audio nativo (`resona-audio-engine`):** Hilo dedicado del SO (`rodio` + `symphonia-all` y `libopus` vía `opus`/`ogg`) con soporte FLAC, MP3, OGG, OPUS, WAV, M4A, AAC, AIFF y ALAC, comunicación por canales (`crossbeam-channel`), **Silent Scrubbing**, throttling de progreso y detección de fin de pista.
 - **Biblioteca local y búsqueda instantánea (`resona-library-db`):** SQLite (`rusqlite` `bundled`, modo WAL + `foreign_keys` + `busy_timeout`), migraciones versionadas (`user_version`), búsqueda `FTS5` insensible a diacríticos, escáner incremental con `lofty`, caché deduplicada de carátulas (`BLAKE3`, máx. 300×300 px) y **vigilancia en tiempo real** de carpetas con `notify` y debounce.
 - **Cola, vistas y persistencia (`resona-core` + `apps/desktop`):** `PlaybackQueue` con Shuffle (ciclo completo sin repeticiones), Repeat (`Off`, `All`, `One`), **Reproducir a continuación**, panel lateral de Cola, vistas de Canciones (ordenable), Álbumes (cuadrícula virtualizada + detalle), Artistas, Playlists locales y restauración de sesión.
 - **Tema dinámico Material y "Reproduciendo ahora":** Extracción de paleta tonal desde la carátula con `material-colors` en hilo de fondo, contraste WCAG garantizado (`>= 4.5:1`), alternancia **Modo Oscuro / Claro**, toggle de color dinámico y vista expandida con carátula en alta resolución.
@@ -28,6 +28,7 @@ resona/
 
 ### Requisitos previos
 - **Rust stable** (compatible con edición 2024; probado con `1.101.0`).
+- **CMake** (requerido para compilar `libopus` empaquetado).
 - **Windows:** MSVC Build Tools (incluido con Visual Studio Build Tools).
 - **Linux:** paquetes de desarrollo de ALSA (`libasound2-dev`), OpenGL/Wayland/X11 y DBus según distribución.
 - **macOS:** Xcode Command Line Tools.
@@ -69,8 +70,8 @@ Los instaladores y paquetes multiplataforma se compilan automáticamente mediant
 Para publicar una nueva beta desde la rama principal:
 
 ```bash
-git tag v0.1.0-beta.1
-git push origin v0.1.0-beta.1
+git tag v0.2.0-beta
+git push origin v0.2.0-beta
 ```
 
 Los tags con sufijo (`-beta`, `-alpha`, `-rc`) se marcan automáticamente como **Pre-release** en GitHub Releases.
