@@ -75,6 +75,9 @@ msgstr "DUR. ↓"
 msgid "Sortable list with instant FTS5 search"
 msgstr "Ordenable y con búsqueda instantánea FTS5"
 
+msgid "Add folder"
+msgstr "Agregar carpeta"
+
 msgid "Add music"
 msgstr "Agregar música"
 
@@ -131,23 +134,44 @@ msgstr "No se encontraron coincidencias"
 msgid "Try a different search term or clear the filter to view your full library."
 msgstr "Prueba con otro término de búsqueda o limpia el filtro para ver toda tu biblioteca."
 
+msgid "Search albums or artists..."
+msgstr "Buscar álbumes o artistas..."
+
+msgid "No matching albums"
+msgstr "No se encontraron álbumes"
+
+msgid "Try a different search term or clear the filter to view all your albums."
+msgstr "Prueba con otro término de búsqueda o limpia el filtro para ver todos tus álbumes."
+
+msgid "Search artists..."
+msgstr "Buscar artistas..."
+
+msgid "No matching artists"
+msgstr "No se encontraron artistas"
+
+msgid "Try a different search term or clear the filter to view all your artists."
+msgstr "Prueba con otro término de búsqueda o limpia el filtro para ver todos tus artistas."
+
 msgid "No music added yet"
 msgstr "Aún no se ha agregado música"
 
-msgid "Click \"Add music\" below or go to Settings to index a folder or open an audio file."
-msgstr "Pulsa «Agregar música» abajo o ve a Ajustes para indexar una carpeta o abrir un archivo de audio."
+msgid "Click \"Add music\" in the top-right corner to index a folder or open an audio file."
+msgstr "Pulsa «Agregar música» en la esquina superior derecha para indexar una carpeta o abrir un archivo de audio."
+
+msgid "Go to Songs and click \"Add music\" in the top-right corner to index a folder or open an audio file."
+msgstr "Ve a Canciones y pulsa «Agregar música» en la esquina superior derecha para indexar una carpeta o abrir un archivo de audio."
 
 msgid "No albums yet"
 msgstr "Aún no hay álbumes"
 
-msgid "Click \"Add music\" below or go to Settings to add a folder and group your tracks by album."
-msgstr "Pulsa «Agregar música» abajo o ve a Ajustes para agregar una carpeta y agrupar tus canciones por álbum."
+msgid "Go to Songs and click \"Add music\" to add a folder and group your tracks by album."
+msgstr "Ve a Canciones y pulsa «Agregar música» para agregar una carpeta y agrupar tus canciones por álbum."
 
 msgid "No artists yet"
 msgstr "Aún no hay artistas"
 
-msgid "Click \"Add music\" below or go to Settings to add a folder and organize your library by artist."
-msgstr "Pulsa «Agregar música» abajo o ve a Ajustes para agregar una carpeta y organizar tu biblioteca por artista."
+msgid "Go to Songs and click \"Add music\" to add a folder and organize your library by artist."
+msgstr "Ve a Canciones y pulsa «Agregar música» para agregar una carpeta y organizar tu biblioteca por artista."
 
 msgid "No favorite tracks yet"
 msgstr "Aún no tienes canciones favoritas"
@@ -294,14 +318,8 @@ msgstr "Carpetas de la biblioteca"
 msgid "Scans your folders for audio metadata and cover art,\nkeeping your library synced without modifying files."
 msgstr "Escanea tus carpetas para leer metadatos y carátulas,\nsincronizando tu biblioteca sin modificar tus archivos."
 
-msgid "Index music"
-msgstr "Indexar música"
-
-msgid "Add a folder to your library or open a single audio file"
-msgstr "Agrega una carpeta a tu biblioteca o abre un archivo de audio"
-
-msgid "No folders added yet. Click \"Add music\" above to index a folder."
-msgstr "Aún no has añadido carpetas. Pulsa «Agregar música» arriba para indexar una carpeta."
+msgid "No folders added yet. Click \"Add folder\" above to index a music folder."
+msgstr "Aún no has añadido carpetas. Pulsa «Agregar carpeta» arriba para indexar una carpeta de música."
 
 msgid "About"
 msgstr "Acerca de"
@@ -314,3 +332,15 @@ msgstr "Licencia: GPL-3.0-or-later"
 
 msgid "Icons by Lucide (ISC License) · Built with Rust & Slint"
 msgstr "Íconos de Lucide (licencia ISC) · Hecho con Rust y Slint"
+
+msgid "Resona Mini Player"
+msgstr "Reproductor flotante de Resona"
+
+msgid "Floating player (Ctrl+P)"
+msgstr "Reproductor flotante (Ctrl+P)"
+
+msgid "Close floating player (Ctrl+P)"
+msgstr "Cerrar reproductor flotante (Ctrl+P)"
+
+msgid "Close floating player (Esc)"
+msgstr "Cerrar reproductor flotante (Esc)"

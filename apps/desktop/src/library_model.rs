@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread::{self, JoinHandle};
 
@@ -14,7 +13,7 @@ use slint::{
 use tracing::debug;
 
 use crate::i18n::{self, EffectiveLang};
-use crate::{AlbumCardItem, AlbumRowItem, AppWindow, ArtistItem, TrackItem};
+use crate::{AlbumCardItem, AlbumRowItem, AppWindow, ArtistItem, QueueItem, TrackItem};
 
 const MAX_CACHED_COVERS: usize = 256;
 const ALBUMS_PER_ROW: usize = 4;
@@ -95,7 +94,6 @@ struct TrackModelInner {
     index_by_id: HashMap<i64, usize>,
     active_track_id: Option<i64>,
     favorite_ids: HashSet<i64>,
-    next_temp_id: i64,
 }
 
 impl TrackModelInner {
@@ -126,7 +124,6 @@ impl TrackListModel {
             index_by_id: HashMap::new(),
             active_track_id: None,
             favorite_ids: HashSet::new(),
-            next_temp_id: -1,
         };
         inner.rebuild_index();
 
@@ -214,45 +211,6 @@ impl TrackListModel {
         self.inner.borrow().index_by_id.get(&id).copied()
     }
 
-    pub fn upsert_local_file(&self, path: PathBuf) -> Track {
-        let lang = self.lang.get();
-        let (track, inserted_at) = {
-            let mut inner = self.inner.borrow_mut();
-            if let Some(existing) = inner.tracks.iter().find(|t| t.path == path).cloned() {
-                (existing, None)
-            } else {
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| i18n::untitled_file(lang))
-                    .to_owned();
-                let id = inner.next_temp_id;
-                inner.next_temp_id -= 1;
-                let track = Track {
-                    id,
-                    path,
-                    title,
-                    artist: Some(i18n::local_file_artist(lang).to_owned()),
-                    album: Some(i18n::current_session_album(lang).to_owned()),
-                    album_artist: None,
-                    track_number: None,
-                    duration_ms: 0,
-                    artwork_hash: None,
-                };
-                let idx = inner.tracks.len();
-                inner.tracks.push(track.clone());
-                inner.index_by_id.insert(track.id, idx);
-                (track, Some(idx))
-            }
-        };
-
-        if let Some(idx) = inserted_at {
-            self.notify.row_added(idx, 1);
-        }
-        track
-    }
-
     pub fn notify_cover_ready(&self, hash: &str) {
         let changed: Vec<usize> = self
             .inner
@@ -309,6 +267,132 @@ impl Model for TrackListModel {
             duration: SharedString::from(duration),
             is_active,
             is_favorite,
+            has_cover,
+            cover_image,
+        })
+    }
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+}
+
+struct QueueModelInner {
+    tracks: Vec<Track>,
+    current_pos: Option<usize>,
+}
+
+/// Modelo virtualizado de la cola de reproducción con carga diferida de carátulas.
+pub struct QueueListModel {
+    inner: RefCell<QueueModelInner>,
+    covers: Rc<RefCell<CoverCache>>,
+    lang: Rc<Cell<EffectiveLang>>,
+    notify: ModelNotify,
+}
+
+impl QueueListModel {
+    pub fn new(covers: Rc<RefCell<CoverCache>>, lang: Rc<Cell<EffectiveLang>>) -> Rc<Self> {
+        Rc::new(Self {
+            inner: RefCell::new(QueueModelInner {
+                tracks: Vec::new(),
+                current_pos: None,
+            }),
+            covers,
+            lang,
+            notify: ModelNotify::default(),
+        })
+    }
+
+    /// Sincroniza la cola; si solo cambió la posición activa, notifica únicamente esas filas
+    /// para conservar el estado de scroll del `ListView`.
+    pub fn sync(&self, tracks: Vec<Track>, current_pos: Option<usize>) {
+        let same_structure = {
+            let mut inner = self.inner.borrow_mut();
+            let same = inner.tracks.len() == tracks.len()
+                && inner.tracks.iter().zip(tracks.iter()).all(|(a, b)| {
+                    a.id == b.id && a.path == b.path && a.artwork_hash == b.artwork_hash
+                });
+            if same {
+                let old_pos = inner.current_pos;
+                inner.current_pos = current_pos;
+                Some((old_pos, current_pos))
+            } else {
+                inner.tracks = tracks;
+                inner.current_pos = current_pos;
+                None
+            }
+        };
+
+        if let Some((old_pos, new_pos)) = same_structure {
+            if let Some(row) = old_pos
+                && old_pos != new_pos
+            {
+                self.notify.row_changed(row);
+            }
+            if let Some(row) = new_pos
+                && old_pos != new_pos
+            {
+                self.notify.row_changed(row);
+            }
+        } else {
+            self.notify.reset();
+        }
+    }
+
+    pub fn notify_cover_ready(&self, hash: &str) {
+        let changed: Vec<usize> = self
+            .inner
+            .borrow()
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| (t.artwork_hash.as_deref() == Some(hash)).then_some(idx))
+            .collect();
+        for row in changed {
+            self.notify.row_changed(row);
+        }
+    }
+
+    pub fn refresh_language(&self) {
+        self.notify.reset();
+    }
+}
+
+impl Model for QueueListModel {
+    type Data = QueueItem;
+
+    fn row_count(&self) -> usize {
+        self.inner.borrow().tracks.len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<Self::Data> {
+        let lang = self.lang.get();
+        let (title, artist, duration, is_current, artwork_hash) = {
+            let inner = self.inner.borrow();
+            let track = inner.tracks.get(row)?;
+            (
+                track.title.clone(),
+                i18n::display_track_artist(track, lang),
+                track.formatted_duration(),
+                inner.current_pos == Some(row),
+                track.artwork_hash.clone(),
+            )
+        };
+
+        let cover = artwork_hash
+            .as_deref()
+            .and_then(|hash| self.covers.borrow_mut().get_or_request(hash));
+        let (has_cover, cover_image) = match cover {
+            Some(img) => (true, img),
+            None => (false, Image::default()),
+        };
+
+        Some(QueueItem {
+            queue_index: row as i32,
+            title: SharedString::from(title),
+            artist: SharedString::from(artist),
+            duration: SharedString::from(duration),
+            is_current,
             has_cover,
             cover_image,
         })
@@ -588,5 +672,52 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_millis(50))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn queue_list_model_sync_updates_current_row_and_tracks_covers() {
+        let (tx, rx) = unbounded::<String>();
+        let covers = CoverCache::new(tx);
+        let lang = Rc::new(Cell::new(EffectiveLang::Es));
+        let model = QueueListModel::new(covers, lang);
+
+        let tracks = vec![
+            Track {
+                id: 1,
+                path: std::path::PathBuf::from("a.flac"),
+                title: "Uno".to_owned(),
+                artist: Some("Artista A".to_owned()),
+                album: None,
+                album_artist: None,
+                track_number: None,
+                duration_ms: 100_000,
+                artwork_hash: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            },
+            Track {
+                id: 2,
+                path: std::path::PathBuf::from("b.flac"),
+                title: "Dos".to_owned(),
+                artist: Some("Artista B".to_owned()),
+                album: None,
+                album_artist: None,
+                track_number: None,
+                duration_ms: 200_000,
+                artwork_hash: None,
+            },
+        ];
+
+        model.sync(tracks.clone(), Some(0));
+        assert_eq!(model.row_count(), 2);
+        let first = model.row_data(0).expect("row 0");
+        assert!(first.is_current);
+        assert!(!model.row_data(1).expect("row 1").is_current);
+        assert_eq!(
+            rx.try_recv().ok().as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        model.sync(tracks, Some(1));
+        assert!(!model.row_data(0).expect("row 0 after step").is_current);
+        assert!(model.row_data(1).expect("row 1 after step").is_current);
     }
 }

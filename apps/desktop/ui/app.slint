@@ -11,6 +11,7 @@ import { AddToPlaylistDialog } from "components/add_to_playlist_dialog.slint";
 import { ConfirmDialog } from "components/confirm_dialog.slint";
 import { EmptyState } from "components/empty_state.slint";
 import { AddMusicDialog } from "components/add_music_dialog.slint";
+export { FloatingPlayerWindow } from "floating_player.slint";
 import {
     AlbumCardItem,
     AlbumGridRow,
@@ -312,6 +313,7 @@ export component AppWindow inherits Window {
     in property <string> language-pref: "auto";
     in property <string> app-version: "0.1.0";
     in property <bool> now-playing-open: false;
+    in property <bool> floating-player-open: false;
 
     in property <[TrackItem]> tracks;
     in property <int> track-count: 0;
@@ -344,9 +346,12 @@ export component AppWindow inherits Window {
 
     in property <string> error-message: "";
     in-out property <string> search-query: "";
+    in-out property <string> album-search-query: "";
+    in-out property <string> artist-search-query: "";
     in property <bool> is-scanning: false;
     in property <float> scan-progress: 0.0;
     in property <string> scan-status: "";
+    in property <bool> scan-status-visible: false;
 
     in property <string> current-title: @tr("Not playing");
     in property <string> current-artist: @tr("Select a track");
@@ -373,6 +378,8 @@ export component AppWindow inherits Window {
     callback rescan-folder(string);
     callback remove-folder(string);
     callback search-changed(string);
+    callback album-search-changed(string);
+    callback artist-search-changed(string);
     callback sort-by(string);
     callback drain-thumbnails();
     callback open-file-clicked();
@@ -421,16 +428,29 @@ export component AppWindow inherits Window {
     callback volume-step(float);
     callback toggle-queue();
     callback toggle-now-playing();
+    callback toggle-floating-player();
+    callback floating-sync-progress(float);
+    callback show-status-toast(string);
+    callback clear-status-toast();
     callback toggle-dark-mode();
     callback toggle-dynamic-color();
     callback language-selected(string);
     callback drain-theme-updates();
-    callback sync-queue-ui();
+    callback drain-library-updates();
+    callback scan-finished();
+    callback folder-scan-completed(string);
+    callback sync-queue-ui(bool);
+    public function scroll-queue-to-row(row: int, instant: bool) {
+        queue-panel.scroll-to-row(row, instant);
+    }
     callback os-media-play();
     callback os-media-pause();
     callback os-media-stop();
     callback os-media-seek-ms(int);
+    callback taskbar-reattach();
     callback playback-state-synced(int);
+    callback track-loaded-synced();
+    callback playback-error-received(string);
 
     title: "Resona";
     icon: Icons.app-icon;
@@ -490,6 +510,10 @@ export component AppWindow inherits Window {
         KeyBinding {
             keys: @keys(Control + E);
             activated => { root.toggle-now-playing(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + P);
+            activated => { root.toggle-floating-player(); }
         }
         KeyBinding {
             keys: @keys(Escape);
@@ -569,6 +593,188 @@ export component AppWindow inherits Window {
                                         overflow: elide;
                                     }
                                 }
+
+                                if root.active-section == "songs": Rectangle {
+                                    height: 34px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: Theme.radius-pill;
+                                    background: header-add-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                    animate background {
+                                        duration: Theme.theme-transition;
+                                        easing: ease-in-out;
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 14px;
+                                        spacing: 6px;
+
+                                        Image {
+                                            width: 15px;
+                                            height: 15px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: Icons.folder-plus;
+                                            image-fit: contain;
+                                            colorize: Theme.on-accent;
+                                        }
+
+                                        Text {
+                                            text: @tr("Add music");
+                                            color: Theme.on-accent;
+                                            font-size: Theme.font-sm;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    header-add-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.add-music-dialog-open = true; }
+                                    }
+                                }
+
+                                if root.active-section == "albums" && !root.in-detail-view: Rectangle {
+                                    width: 280px;
+                                    height: 36px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.bg-surface-elevated;
+                                    border-width: 1px;
+                                    border-color: album-search-input.has-focus ? Theme.accent : Theme.border-subtle;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-sm;
+                                        padding-right: Theme.space-xs;
+                                        spacing: Theme.space-xs;
+
+                                        Image {
+                                            width: 16px;
+                                            height: 16px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: Icons.search;
+                                            image-fit: contain;
+                                            colorize: album-search-input.has-focus ? Theme.accent : Theme.text-muted;
+
+                                            animate colorize {
+                                                duration: Theme.theme-transition;
+                                                easing: ease-in-out;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            background: Colors.transparent;
+                                            clip: true;
+
+                                            if root.album-search-query == "": Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: @tr("Search albums or artists...");
+                                                color: Theme.text-muted;
+                                                font-size: Theme.font-sm;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            album-search-input := TextInput {
+                                                width: 100%;
+                                                height: 100%;
+                                                text <=> root.album-search-query;
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-sm;
+                                                single-line: true;
+                                                vertical-alignment: center;
+
+                                                edited => {
+                                                    root.album-search-changed(self.text);
+                                                }
+                                            }
+                                        }
+
+                                        if root.album-search-query != "": IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 26px;
+                                            icon-size: 14px;
+                                            icon: Icons.x;
+                                            clicked => {
+                                                root.album-search-query = "";
+                                                root.album-search-changed("");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.active-section == "artists" && !root.in-detail-view: Rectangle {
+                                    width: 280px;
+                                    height: 36px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.bg-surface-elevated;
+                                    border-width: 1px;
+                                    border-color: artist-search-input.has-focus ? Theme.accent : Theme.border-subtle;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-sm;
+                                        padding-right: Theme.space-xs;
+                                        spacing: Theme.space-xs;
+
+                                        Image {
+                                            width: 16px;
+                                            height: 16px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: Icons.search;
+                                            image-fit: contain;
+                                            colorize: artist-search-input.has-focus ? Theme.accent : Theme.text-muted;
+
+                                            animate colorize {
+                                                duration: Theme.theme-transition;
+                                                easing: ease-in-out;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            background: Colors.transparent;
+                                            clip: true;
+
+                                            if root.artist-search-query == "": Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: @tr("Search artists...");
+                                                color: Theme.text-muted;
+                                                font-size: Theme.font-sm;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            artist-search-input := TextInput {
+                                                width: 100%;
+                                                height: 100%;
+                                                text <=> root.artist-search-query;
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-sm;
+                                                single-line: true;
+                                                vertical-alignment: center;
+
+                                                edited => {
+                                                    root.artist-search-changed(self.text);
+                                                }
+                                            }
+                                        }
+
+                                        if root.artist-search-query != "": IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 26px;
+                                            icon-size: 14px;
+                                            icon: Icons.x;
+                                            clicked => {
+                                                root.artist-search-query = "";
+                                                root.artist-search-changed("");
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             // Aviso descartable de error
@@ -604,40 +810,63 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Indicador compacto de escaneo en segundo plano
+                            // Indicador compacto de escaneo / aviso temporal (5 s + desvanecimiento hacia arriba)
                             if root.is-scanning || root.scan-status != "": Rectangle {
-                                height: root.is-scanning ? 34px : 24px;
-                                border-radius: Theme.radius-sm;
-                                background: Theme.accent-soft;
+                                property <bool> shown: root.is-scanning || root.scan-status-visible;
+                                property <length> target-height: root.is-scanning ? 34px : 26px;
 
-                                VerticalLayout {
-                                    padding-left: Theme.space-sm;
-                                    padding-right: Theme.space-sm;
-                                    padding-top: 4px;
-                                    padding-bottom: 4px;
-                                    spacing: 4px;
-                                    alignment: center;
+                                height: self.shown ? self.target-height : 0px;
+                                clip: true;
+                                background: Colors.transparent;
 
-                                    Text {
-                                        text: root.scan-status;
-                                        color: Theme.text-primary;
-                                        font-size: Theme.font-xs;
-                                        overflow: elide;
+                                animate height {
+                                    duration: 300ms;
+                                    easing: ease-in-out;
+                                }
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: parent.shown ? 0px : -16px;
+                                    width: parent.width;
+                                    height: parent.target-height;
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.accent-soft;
+                                    opacity: parent.shown ? 1.0 : 0.0;
+
+                                    animate y, opacity {
+                                        duration: 300ms;
+                                        easing: ease-in-out;
                                     }
 
-                                    if root.is-scanning: Rectangle {
-                                        height: 3px;
-                                        border-radius: Theme.radius-pill;
-                                        background: Theme.track-bar-bg;
-                                        clip: true;
+                                    VerticalLayout {
+                                        padding-left: Theme.space-sm;
+                                        padding-right: Theme.space-sm;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        spacing: 4px;
+                                        alignment: center;
 
-                                        Rectangle {
-                                            x: 0px;
-                                            y: 0px;
-                                            height: 100%;
-                                            width: parent.width * max(0.0, min(1.0, root.scan-progress));
+                                        Text {
+                                            text: root.scan-status;
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-xs;
+                                            overflow: elide;
+                                        }
+
+                                        if root.is-scanning: Rectangle {
+                                            height: 3px;
                                             border-radius: Theme.radius-pill;
-                                            background: Theme.accent;
+                                            background: Theme.track-bar-bg;
+                                            clip: true;
+
+                                            Rectangle {
+                                                x: 0px;
+                                                y: 0px;
+                                                height: 100%;
+                                                width: parent.width * max(0.0, min(1.0, root.scan-progress));
+                                                border-radius: Theme.radius-pill;
+                                                background: Theme.accent;
+                                            }
                                         }
                                     }
                                 }
@@ -763,11 +992,9 @@ export component AppWindow inherits Window {
                                         height: 100%;
                                         icon: Icons.music;
                                         title: @tr("No music added yet");
-                                        description: @tr("Click \"Add music\" below or go to Settings to index a folder or open an audio file.");
-                                        action-label: @tr("Add music");
-                                        action-icon: Icons.folder-plus;
-                                        has-action-icon: true;
-                                        action-clicked => { root.add-music-dialog-open = true; }
+                                        description: root.active-section == "songs"
+                                            ? @tr("Click \"Add music\" in the top-right corner to index a folder or open an audio file.")
+                                            : @tr("Go to Songs and click \"Add music\" in the top-right corner to index a folder or open an audio file.");
                                     }
                                 }
                             }
@@ -792,16 +1019,20 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if root.album-rows.length == 0: EmptyState {
+                                    if root.album-rows.length == 0 && root.album-search-query != "": EmptyState {
+                                        width: 100%;
+                                        height: 100%;
+                                        icon: Icons.search;
+                                        title: @tr("No matching albums");
+                                        description: @tr("Try a different search term or clear the filter to view all your albums.");
+                                    }
+
+                                    if root.album-rows.length == 0 && root.album-search-query == "": EmptyState {
                                         width: 100%;
                                         height: 100%;
                                         icon: Icons.disc-3;
                                         title: @tr("No albums yet");
-                                        description: @tr("Click \"Add music\" below or go to Settings to add a folder and group your tracks by album.");
-                                        action-label: @tr("Add music");
-                                        action-icon: Icons.folder-plus;
-                                        has-action-icon: true;
-                                        action-clicked => { root.add-music-dialog-open = true; }
+                                        description: @tr("Go to Songs and click \"Add music\" to add a folder and group your tracks by album.");
                                     }
                                 }
 
@@ -940,16 +1171,20 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if root.artists.length == 0: EmptyState {
+                                    if root.artists.length == 0 && root.artist-search-query != "": EmptyState {
+                                        width: 100%;
+                                        height: 100%;
+                                        icon: Icons.search;
+                                        title: @tr("No matching artists");
+                                        description: @tr("Try a different search term or clear the filter to view all your artists.");
+                                    }
+
+                                    if root.artists.length == 0 && root.artist-search-query == "": EmptyState {
                                         width: 100%;
                                         height: 100%;
                                         icon: Icons.user;
                                         title: @tr("No artists yet");
-                                        description: @tr("Click \"Add music\" below or go to Settings to add a folder and organize your library by artist.");
-                                        action-label: @tr("Add music");
-                                        action-icon: Icons.folder-plus;
-                                        has-action-icon: true;
-                                        action-clicked => { root.add-music-dialog-open = true; }
+                                        description: @tr("Go to Songs and click \"Add music\" to add a folder and organize your library by artist.");
                                     }
                                 }
 
@@ -1421,8 +1656,49 @@ export component AppWindow inherits Window {
                                             background: Colors.transparent;
                                         }
 
+                                        Rectangle {
+                                            height: 28px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: Theme.radius-sm;
+                                            background: settings-add-folder-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                            animate background {
+                                                duration: Theme.theme-transition;
+                                                easing: ease-in-out;
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 12px;
+                                                spacing: 6px;
+
+                                                Image {
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    source: Icons.folder-plus;
+                                                    image-fit: contain;
+                                                    colorize: Theme.on-accent;
+                                                }
+
+                                                Text {
+                                                    text: @tr("Add folder");
+                                                    color: Theme.on-accent;
+                                                    font-size: Theme.font-xs;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            settings-add-folder-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.add-folder-clicked(); }
+                                            }
+                                        }
+
                                         if root.folders.length > 0 || root.library-track-count > 0: Rectangle {
                                             height: 28px;
+                                            y: (parent.height - self.height) / 2;
                                             border-radius: Theme.radius-sm;
                                             background: clear-lib-touch.has-hover ? Theme.error-bg : Theme.bg-surface-elevated;
                                             border-width: 1px;
@@ -1448,103 +1724,8 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    Rectangle {
-                                        height: 60px;
-                                        border-radius: Theme.radius-md;
-                                        background: Theme.bg-surface-elevated;
-
-                                        animate background {
-                                            duration: Theme.theme-transition;
-                                            easing: ease-in-out;
-                                        }
-
-                                        HorizontalLayout {
-                                            padding-left: Theme.space-md;
-                                            padding-right: Theme.space-md;
-                                            spacing: Theme.space-sm;
-
-                                            Image {
-                                                width: 18px;
-                                                height: 18px;
-                                                y: (parent.height - self.height) / 2;
-                                                source: Icons.folder-plus;
-                                                image-fit: contain;
-                                                colorize: Theme.accent;
-
-                                                animate colorize {
-                                                    duration: Theme.theme-transition;
-                                                    easing: ease-in-out;
-                                                }
-                                            }
-
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                preferred-width: 0px;
-                                                alignment: center;
-                                                spacing: 2px;
-
-                                                Text {
-                                                    text: @tr("Index music");
-                                                    color: Theme.text-primary;
-                                                    font-size: Theme.font-md;
-                                                    font-weight: 600;
-                                                    horizontal-alignment: left;
-                                                    overflow: elide;
-                                                }
-
-                                                Text {
-                                                    text: @tr("Add a folder to your library or open a single audio file");
-                                                    color: Theme.text-secondary;
-                                                    font-size: Theme.font-xs;
-                                                    horizontal-alignment: left;
-                                                    overflow: elide;
-                                                }
-                                            }
-
-                                            Rectangle {
-                                                height: 32px;
-                                                y: (parent.height - self.height) / 2;
-                                                border-radius: Theme.radius-pill;
-                                                background: cfg-add-touch.has-hover ? Theme.accent-hover : Theme.accent;
-
-                                                animate background {
-                                                    duration: Theme.theme-transition;
-                                                    easing: ease-in-out;
-                                                }
-
-                                                HorizontalLayout {
-                                                    padding-left: 12px;
-                                                    padding-right: 14px;
-                                                    spacing: 6px;
-
-                                                    Image {
-                                                        width: 15px;
-                                                        height: 15px;
-                                                        y: (parent.height - self.height) / 2;
-                                                        source: Icons.folder-plus;
-                                                        image-fit: contain;
-                                                        colorize: Theme.on-accent;
-                                                    }
-
-                                                    Text {
-                                                        text: @tr("Add music");
-                                                        color: Theme.on-accent;
-                                                        font-size: Theme.font-sm;
-                                                        font-weight: 600;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
-
-                                                cfg-add-touch := TouchArea {
-                                                    mouse-cursor: pointer;
-                                                    clicked => { root.add-music-dialog-open = true; }
-                                                }
-                                            }
-                                        }
-                                    }
-
                                     if root.folders.length == 0: Text {
-                                        text: @tr("No folders added yet. Click \"Add music\" above to index a folder.");
+                                        text: @tr("No folders added yet. Click \"Add folder\" above to index a music folder.");
                                         color: Theme.text-muted;
                                         font-size: Theme.font-sm;
                                         wrap: word-wrap;
@@ -1643,8 +1824,6 @@ export component AppWindow inherits Window {
                         elapsed-text: root.elapsed-text;
                         duration-text: root.duration-text;
 
-                        close-clicked => { root.toggle-now-playing(); }
-                        toggle-queue => { root.toggle-queue(); }
                         toggle-favorite => { root.toggle-current-favorite(); }
                         toggle-play => { root.toggle-play(); }
                         previous-track => { root.previous-track(); }
@@ -1657,7 +1836,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                QueuePanel {
+                queue-panel := QueuePanel {
                     is-open: root.queue-open;
                     items: root.queue-items;
                     jump-to(idx) => { root.queue-jump(idx); }
@@ -1682,6 +1861,7 @@ export component AppWindow inherits Window {
                 repeat-mode: root.repeat-mode;
                 queue-open: root.queue-open;
                 now-playing-open: root.now-playing-open;
+                floating-player-open: root.floating-player-open;
                 is-muted: root.is-muted;
                 progress: root.progress;
                 elapsed-text: root.elapsed-text;
@@ -1701,6 +1881,7 @@ export component AppWindow inherits Window {
                 volume-changed(val) => { root.volume-changed(val); }
                 toggle-queue => { root.toggle-queue(); }
                 toggle-now-playing => { root.toggle-now-playing(); }
+                toggle-floating-player => { root.toggle-floating-player(); }
             }
         }
 

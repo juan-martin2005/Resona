@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+mod instance_lock;
 mod library_model;
+mod library_worker;
 mod os_media;
+mod scan_queue;
+mod session_saver;
+mod taskbar_controls;
 mod theme_engine;
 
 use std::cell::{Cell, RefCell};
@@ -11,29 +16,38 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use i18n::{EffectiveLang, LanguagePref};
+use instance_lock::InstanceLock;
 use library_model::{
-    AlbumGridModel, ArtistListModel, CoverCache, ThumbResult, TrackListModel,
+    AlbumGridModel, ArtistListModel, CoverCache, QueueListModel, ThumbResult, TrackListModel,
     decode_to_slint_image, spawn_thumbnail_loader,
 };
+use library_worker::{DbResult, LibraryWorker, RemovalSnapshot, ViewPayload, ViewQuery};
 use os_media::OsMediaController;
-use resona_audio_engine::RodioAudioEngine;
+use resona_audio_engine::{AudioEngineError, RodioAudioEngine};
 use resona_core::{
-    AudioEngine, PlaybackQueue, PlaybackState, PlayerCommand, PlayerEvent, SessionState,
-    SortDirection, Track, TrackSortField, format_duration_ms,
+    AudioEngine, PlaybackQueue, PlaybackState, PlayerCommand, PlayerEvent, RepeatMode,
+    SessionState, SortDirection, Track, TrackSortField, format_duration_ms,
 };
 use resona_library_db::{
     ArtworkCache, LibraryPaths, LibraryStore, LibraryWatcher, ScanEvent, ScanProgress, WatchEvent,
-    spawn_folder_scan,
+    spawn_folder_scan_cancellable,
 };
-use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, VecModel, Weak};
+use scan_queue::{ScanQueue, observe_scan_channel};
+use session_saver::SessionSaver;
+use slint::{
+    CloseRequestResponse, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
+    TimerMode, VecModel, Weak,
+};
 use souvlaki::{MediaControlEvent, SeekDirection};
+use taskbar_controls::TaskbarControls;
 use theme_engine::{
-    ResonaPalette, ThemeRequest, ThemeUpdate, apply_palette, base_palette, spawn_theme_worker,
+    ResonaPalette, ThemeRequest, ThemeUpdate, apply_palette, apply_palette_to_floating,
+    base_palette, spawn_theme_worker,
 };
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -41,7 +55,130 @@ use tracing_subscriber::EnvFilter;
 slint::include_modules!();
 
 const SEEK_GUARD_MS: u64 = 250;
+const SEARCH_DEBOUNCE_MS: u64 = 150;
+const STATUS_TOAST_DURATION_MS: u64 = 5_000;
+const STATUS_TOAST_FADE_MS: u64 = 340;
 const FAVORITES_PLAYLIST_ID: i64 = 0;
+const FLOATING_V_MIN_WIDTH: f32 = 140.0;
+const FLOATING_V_MIN_HEIGHT: f32 = 172.0;
+const FLOATING_V_PREF_HEIGHT: f32 = 240.0;
+const FLOATING_V_NON_COVER_HEIGHT: f32 = 84.0;
+const FLOATING_V_OUTER_PADDING_H: f32 = 8.0;
+const FLOATING_H_MIN_WIDTH: f32 = 260.0;
+const FLOATING_H_MIN_HEIGHT: f32 = 104.0;
+const FLOATING_H_PREF_WIDTH: f32 = 320.0;
+const FLOATING_H_PREF_HEIGHT: f32 = 124.0;
+const FLOATING_MAX_SCREEN_RATIO: f32 = 0.20;
+
+fn floating_min_size(compact_horizontal: bool) -> (f32, f32) {
+    if compact_horizontal {
+        (FLOATING_H_MIN_WIDTH, FLOATING_H_MIN_HEIGHT)
+    } else {
+        (FLOATING_V_MIN_WIDTH, FLOATING_V_MIN_HEIGHT)
+    }
+}
+
+fn close_floating_and_unhide_main(ui: &AppWindow, state: &mut AppState, hide_floating: bool) {
+    state.floating_player_open = false;
+    ui.set_floating_player_open(false);
+    // Mostrar primero la ventana principal para conservar el keepalive del event loop de Slint.
+    if let Err(err) = ui.show() {
+        warn!(%err, "No se pudo restaurar la ventana principal");
+    }
+    ui.window().set_minimized(false);
+    if hide_floating && let Some(floating) = &state.floating_player {
+        let _ = floating.hide();
+    }
+}
+
+fn compute_floating_max_logical_size(
+    phys_screen_width: u32,
+    phys_screen_height: u32,
+    scale_factor: f32,
+    compact_horizontal: bool,
+) -> (f32, f32) {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let (min_w, min_h) = floating_min_size(compact_horizontal);
+    let max_w = ((phys_screen_width as f32 / sf) * FLOATING_MAX_SCREEN_RATIO)
+        .round()
+        .max(min_w);
+    let max_h = ((phys_screen_height as f32 / sf) * FLOATING_MAX_SCREEN_RATIO)
+        .round()
+        .max(min_h);
+    (max_w, max_h)
+}
+
+fn compute_floating_target_logical_size(
+    max_w: f32,
+    max_h: f32,
+    compact_horizontal: bool,
+) -> (f32, f32) {
+    let (min_w, min_h) = floating_min_size(compact_horizontal);
+    if compact_horizontal {
+        (
+            FLOATING_H_PREF_WIDTH.clamp(min_w, max_w),
+            FLOATING_H_PREF_HEIGHT.clamp(min_h, max_h),
+        )
+    } else {
+        let target_h = FLOATING_V_PREF_HEIGHT.clamp(min_h, max_h);
+        let ideal_cover_side = (target_h - FLOATING_V_NON_COVER_HEIGHT).max(0.0);
+        let target_w = (ideal_cover_side + FLOATING_V_OUTER_PADDING_H).clamp(min_w, max_w);
+        (target_w, target_h)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_monitor_physical_size(ui: &AppWindow) -> (u32, u32) {
+    use std::ffi::c_void;
+
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    let handle = ui.window().window_handle();
+    if let Ok(raw) = handle.window_handle()
+        && let RawWindowHandle::Win32(win32) = raw.as_raw()
+    {
+        let hwnd = HWND(win32.hwnd.get() as *mut c_void);
+        // SAFETY: `hwnd` es el identificador Win32 válido de la ventana principal.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !monitor.is_invalid() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info.cbSize` está inicializado correctamente.
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                let w = info.rcMonitor.right.saturating_sub(info.rcMonitor.left);
+                let h = info.rcMonitor.bottom.saturating_sub(info.rcMonitor.top);
+                if w > 0 && h > 0 {
+                    return (w as u32, h as u32);
+                }
+            }
+        }
+    }
+
+    // SAFETY: consulta de métricas del monitor principal.
+    let cx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let cy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if cx > 0 && cy > 0 {
+        (cx as u32, cy as u32)
+    } else {
+        (1920, 1080)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_monitor_physical_size(_ui: &AppWindow) -> (u32, u32) {
+    (1920, 1080)
+}
 
 /// Estado compartido sin locks para coordinar Silent Scrubbing entre UI y puente de eventos.
 #[derive(Clone)]
@@ -69,9 +206,13 @@ impl ScrubState {
     }
 
     fn reset(&self) {
+        self.clear_scrub_guard();
+        self.last_position_ms.store(0, Ordering::Release);
+    }
+
+    fn clear_scrub_guard(&self) {
         self.is_scrubbing.store(false, Ordering::Release);
         self.seek_guard_until_ms.store(0, Ordering::Release);
-        self.last_position_ms.store(0, Ordering::Release);
     }
 
     fn should_ignore_progress(&self) -> bool {
@@ -92,7 +233,7 @@ struct ModelsBundle {
     artists: Rc<ArtistListModel>,
     playlists: Rc<VecModel<PlaylistItem>>,
     folders: Rc<VecModel<FolderItem>>,
-    queue: Rc<VecModel<QueueItem>>,
+    queue: Rc<QueueListModel>,
 }
 
 enum PendingConfirmAction {
@@ -118,7 +259,14 @@ struct AppState {
     theme_tx: Option<Sender<ThemeRequest>>,
     artwork_cache: ArtworkCache,
     os_media: Option<OsMediaController>,
+    taskbar_controls: Option<TaskbarControls>,
+    floating_player: Option<FloatingPlayerWindow>,
+    floating_player_open: bool,
+    floating_compact_horizontal: bool,
     watcher: Option<LibraryWatcher>,
+    session_saver: SessionSaver,
+    library_worker: LibraryWorker,
+    view_generation: u64,
     dark_mode: bool,
     dynamic_color: bool,
     language_pref: LanguagePref,
@@ -127,6 +275,84 @@ struct AppState {
     volume: f32,
     is_muted: bool,
     queue_open: bool,
+    auto_advancing: bool,
+    consecutive_load_failures: usize,
+    pending_resume_position_ms: Option<u64>,
+}
+
+fn runtime_shuffle_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x5245_534F_4E41_0004);
+    let pid = u64::from(std::process::id());
+    nanos ^ pid.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15
+}
+
+fn sanitize_restored_position_ms(saved_ms: u64, duration_ms: u64) -> u64 {
+    if duration_ms > 0 {
+        if saved_ms >= duration_ms { 0 } else { saved_ms }
+    } else {
+        saved_ms
+    }
+}
+
+fn play_command_for_resume(path: PathBuf, resume_position_ms: Option<u64>) -> PlayerCommand {
+    match resume_position_ms.filter(|&ms| ms > 0) {
+        Some(ms) => PlayerCommand::LoadAndPlayAt {
+            path,
+            position: Duration::from_millis(ms),
+        },
+        None => PlayerCommand::LoadAndPlay(path),
+    }
+}
+
+fn apply_position_to_ui(ui: &AppWindow, position_ms: u64, duration_ms: u64) {
+    if duration_ms > 0 {
+        let ratio = (position_ms as f64 / duration_ms as f64).clamp(0.0, 1.0) as f32;
+        ui.set_progress(ratio);
+        ui.set_duration_text(SharedString::from(format_duration_ms(duration_ms)));
+    } else {
+        ui.set_progress(0.0);
+    }
+    ui.set_elapsed_text(SharedString::from(format_duration_ms(position_ms)));
+}
+
+fn start_playback_of_current(
+    ui: &AppWindow,
+    state: &mut AppState,
+    engine: &RodioAudioEngine,
+    scrub: &ScrubState,
+    track: Track,
+) {
+    let resume_ms = state.pending_resume_position_ms.take().filter(|&ms| ms > 0);
+    scrub.clear_scrub_guard();
+    scrub
+        .current_duration_ms
+        .store(track.duration_ms, Ordering::Release);
+    scrub
+        .last_position_ms
+        .store(resume_ms.unwrap_or(0), Ordering::Release);
+    state.display_track(ui, &track);
+    if let Some(ms) = resume_ms {
+        apply_position_to_ui(ui, ms, track.duration_ms);
+    }
+    dispatch_engine_command(engine, play_command_for_resume(track.path, resume_ms));
+    persist_session(state, scrub);
+}
+
+fn next_track_after_auto_advance_error(
+    queue: &mut PlaybackQueue,
+    consecutive_failures: &mut usize,
+) -> Option<Track> {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    if queue.repeat_mode() == RepeatMode::One
+        || queue.is_empty()
+        || *consecutive_failures >= queue.len()
+    {
+        return None;
+    }
+    queue.on_track_ended().cloned()
 }
 
 impl AppState {
@@ -135,33 +361,53 @@ impl AppState {
     }
 
     fn sync_queue_model(&self) {
-        let lang = self.lang();
-        let current_pos = self.queue.current_position();
-        let items: Vec<QueueItem> = self
+        let ordered: Vec<Track> = self.queue.ordered_tracks().into_iter().cloned().collect();
+        self.models
             .queue
-            .ordered_tracks()
-            .into_iter()
-            .enumerate()
-            .map(|(idx, track)| QueueItem {
-                queue_index: idx as i32,
-                title: SharedString::from(track.title.as_str()),
-                artist: SharedString::from(i18n::display_track_artist(track, lang)),
-                duration: SharedString::from(track.formatted_duration()),
-                is_current: current_pos == Some(idx),
-            })
-            .collect();
-        self.models.queue.set_vec(items);
+            .sync(ordered, self.queue.current_position());
     }
 
-    fn apply_current_theme(&self, ui: &AppWindow) {
-        let palette = if self.dynamic_color
+    fn current_palette(&self) -> ResonaPalette {
+        if self.dynamic_color
             && let Some((dark, light)) = self.extracted_palettes
         {
             if self.dark_mode { dark } else { light }
         } else {
             base_palette(self.dark_mode)
-        };
+        }
+    }
+
+    fn apply_current_theme(&self, ui: &AppWindow) {
+        let palette = self.current_palette();
         apply_palette(ui, &palette);
+        if let Some(floating) = &self.floating_player {
+            apply_palette_to_floating(floating, &palette);
+        }
+    }
+
+    fn sync_floating_player_from_ui(&self, ui: &AppWindow) {
+        if !self.floating_player_open {
+            return;
+        }
+        let Some(floating) = &self.floating_player else {
+            return;
+        };
+        let has_hi_res = ui.get_has_hi_res_cover();
+        let has_cover = has_hi_res || ui.get_has_current_cover();
+        let cover = if has_hi_res {
+            ui.get_hi_res_cover()
+        } else {
+            ui.get_current_cover()
+        };
+        floating.set_current_title(ui.get_current_title());
+        floating.set_current_artist(ui.get_current_artist());
+        floating.set_has_cover(has_cover);
+        floating.set_cover(cover);
+        floating.set_is_playing(ui.get_is_playing());
+        floating.set_progress(ui.get_progress());
+        floating.set_elapsed_text(ui.get_elapsed_text());
+        floating.set_duration_text(ui.get_duration_text());
+        floating.set_compact_horizontal(self.floating_compact_horizontal);
     }
 
     fn ensure_os_media(&mut self, ui: &AppWindow, playback_state: PlaybackState, pos_ms: u64) {
@@ -172,11 +418,19 @@ impl AppState {
                 let cover_path = track
                     .artwork_hash
                     .as_deref()
-                    .map(|hash| self.artwork_cache.thumbnail_path(hash));
+                    .and_then(|hash| self.artwork_cache.thumbnail_path(hash));
                 controller.sync_metadata(track, cover_path.as_deref());
             }
             controller.sync_playback(playback_state, pos_ms);
             self.os_media = Some(controller);
+        }
+
+        if self.taskbar_controls.is_none()
+            && let Some(mut controls) =
+                TaskbarControls::new(ui, playback_state == PlaybackState::Playing, self.lang())
+        {
+            controls.sync_track(self.queue.current(), self.lang());
+            self.taskbar_controls = Some(controls);
         }
     }
 
@@ -222,18 +476,29 @@ impl AppState {
             let cover_path = track
                 .artwork_hash
                 .as_deref()
-                .map(|hash| self.artwork_cache.thumbnail_path(hash));
+                .and_then(|hash| self.artwork_cache.thumbnail_path(hash));
             os_media.sync_metadata(track, cover_path.as_deref());
         }
+        if let Some(taskbar_controls) = self.taskbar_controls.as_mut() {
+            taskbar_controls.sync_track(Some(track), lang);
+        }
+        self.sync_floating_player_from_ui(ui);
     }
 
     fn shutdown(&mut self) {
+        if let Some(floating) = self.floating_player.take() {
+            let _ = floating.hide();
+        }
+        self.floating_player_open = false;
+        self.taskbar_controls.take();
         self.os_media.take();
         if let Some(mut watcher) = self.watcher.take() {
             watcher.shutdown();
         }
         self.theme_tx.take();
         self.models.covers.borrow_mut().close();
+        self.library_worker.shutdown();
+        self.session_saver.flush_and_shutdown();
     }
 
     fn snapshot_session(&self, last_position_ms: u64) -> SessionState {
@@ -254,7 +519,16 @@ fn schedule_queue_sync(ui_weak: &Weak<AppWindow>) {
     let ui_weak = ui_weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
-            ui.invoke_sync_queue_ui();
+            ui.invoke_sync_queue_ui(false);
+        }
+    });
+}
+
+fn schedule_queue_sync_and_follow(ui_weak: &Weak<AppWindow>) {
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.invoke_sync_queue_ui(true);
         }
     });
 }
@@ -277,80 +551,162 @@ fn parse_sort_field(key: &str) -> TrackSortField {
     }
 }
 
-fn refresh_songs_view(ui: &AppWindow, state: &AppState, library: &LibraryStore) {
-    let query = ui.get_search_query();
-    let result = if query.trim().is_empty() {
-        library.list_tracks_sorted(state.sort_field, state.sort_dir)
-    } else {
-        library.search_tracks(query.as_str())
+fn build_view_query(ui: &AppWindow, state: &AppState) -> ViewQuery {
+    match state.active_section.as_str() {
+        "albums" => ViewQuery::Albums {
+            query: ui.get_album_search_query().as_str().to_owned(),
+            detail_album: state.detail_album.clone(),
+        },
+        "artists" => ViewQuery::Artists {
+            query: ui.get_artist_search_query().as_str().to_owned(),
+            detail_artist: state.detail_artist.clone(),
+        },
+        "playlists" => ViewQuery::Playlists {
+            active_playlist_id: state.active_playlist_id,
+        },
+        "settings" => ViewQuery::Settings,
+        _ => ViewQuery::Songs {
+            query: ui.get_search_query().as_str().to_owned(),
+            sort_field: state.sort_field,
+            sort_dir: state.sort_dir,
+        },
+    }
+}
+
+fn schedule_active_view_refresh(ui: &AppWindow, state: &mut AppState) {
+    let query = build_view_query(ui, state);
+    state.view_generation = state.library_worker.request_view(query);
+}
+
+fn apply_playlists_sidebar_data(
+    ui: &AppWindow,
+    state: &mut AppState,
+    playlists: Vec<resona_core::Playlist>,
+    favorites_count: usize,
+) -> Option<String> {
+    let lang = state.lang();
+    let favorites_name = i18n::favorites_playlist_name(lang);
+    let valid_user_selection = state
+        .active_playlist_id
+        .is_some_and(|id| id == FAVORITES_PLAYLIST_ID || playlists.iter().any(|p| p.id == id));
+    if !valid_user_selection {
+        state.active_playlist_id = Some(FAVORITES_PLAYLIST_ID);
+    }
+
+    let active_name = match state.active_playlist_id {
+        Some(FAVORITES_PLAYLIST_ID) => Some(favorites_name.to_owned()),
+        Some(id) => playlists
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone()),
+        None => None,
     };
-    match result {
-        Ok(tracks) => {
+
+    let mut items = Vec::with_capacity(playlists.len() + 1);
+    items.push(PlaylistItem {
+        id: FAVORITES_PLAYLIST_ID as i32,
+        name: SharedString::from(favorites_name),
+        track_count_label: SharedString::from(i18n::track_count_label(favorites_count, lang)),
+        is_favorites: true,
+    });
+    for p in playlists {
+        items.push(PlaylistItem {
+            id: p.id as i32,
+            name: SharedString::from(p.name),
+            track_count_label: SharedString::from(i18n::track_count_label(
+                p.track_count as usize,
+                lang,
+            )),
+            is_favorites: false,
+        });
+    }
+    state.models.playlists.set_vec(items);
+    let active_id = state.active_playlist_id.unwrap_or(FAVORITES_PLAYLIST_ID);
+    ui.set_active_playlist_id(active_id as i32);
+    active_name
+}
+
+fn apply_view_payload(ui: &AppWindow, state: &mut AppState, payload: ViewPayload) {
+    let lang = state.lang();
+    match payload {
+        ViewPayload::Songs(tracks) => {
+            if !matches!(state.active_section.as_str(), "songs" | "home") {
+                return;
+            }
             let count = tracks.len() as i32;
             state.models.tracks.set_tracks(tracks);
             ui.set_track_count(count);
         }
-        Err(err) => {
-            error!(%err, "Error cargando lista de canciones");
-            ui.set_error_message(SharedString::from(i18n::err_library(&err, state.lang())));
-        }
-    }
-}
-
-fn refresh_library_count(ui: &AppWindow, library: &LibraryStore) {
-    if let Ok(all) = library.list_tracks() {
-        ui.set_library_track_count(all.len() as i32);
-    }
-}
-
-fn refresh_albums_view(ui: &AppWindow, state: &AppState, library: &LibraryStore) {
-    let lang = state.lang();
-    if let Some(ref album_key) = state.detail_album {
-        match library.list_tracks_by_album(album_key) {
-            Ok(tracks) => {
-                let count = tracks.len();
-                state.models.tracks.set_tracks(tracks);
-                ui.set_in_detail_view(true);
-                ui.set_detail_title(SharedString::from(i18n::display_album_str(
-                    Some(album_key.as_str()),
-                    lang,
-                )));
-                ui.set_detail_subtitle(SharedString::from(i18n::track_count_label(count, lang)));
-                ui.set_track_count(count as i32);
+        ViewPayload::Albums(albums) => {
+            if state.active_section != "albums" || state.detail_album.is_some() {
+                return;
             }
-            Err(err) => error!(%err, "Error cargando pistas del álbum"),
+            ui.set_in_detail_view(false);
+            state.models.albums.set_albums(albums);
         }
-    } else {
-        ui.set_in_detail_view(false);
-        match library.list_albums() {
-            Ok(albums) => state.models.albums.set_albums(albums),
-            Err(err) => error!(%err, "Error cargando álbumes"),
-        }
-    }
-}
-
-fn refresh_artists_view(ui: &AppWindow, state: &AppState, library: &LibraryStore) {
-    let lang = state.lang();
-    if let Some(ref artist_key) = state.detail_artist {
-        match library.list_tracks_by_artist(artist_key) {
-            Ok(tracks) => {
-                let count = tracks.len();
-                state.models.tracks.set_tracks(tracks);
-                ui.set_in_detail_view(true);
-                ui.set_detail_title(SharedString::from(i18n::display_artist_str(
-                    Some(artist_key.as_str()),
-                    lang,
-                )));
-                ui.set_detail_subtitle(SharedString::from(i18n::track_count_label(count, lang)));
-                ui.set_track_count(count as i32);
+        ViewPayload::AlbumDetail { title_key, tracks } => {
+            if state.active_section != "albums"
+                || state.detail_album.as_deref() != Some(title_key.as_str())
+            {
+                return;
             }
-            Err(err) => error!(%err, "Error cargando pistas del artista"),
+            let count = tracks.len();
+            state.models.tracks.set_tracks(tracks);
+            ui.set_in_detail_view(true);
+            ui.set_detail_title(SharedString::from(i18n::display_album_str(
+                Some(title_key.as_str()),
+                lang,
+            )));
+            ui.set_detail_subtitle(SharedString::from(i18n::track_count_label(count, lang)));
+            ui.set_track_count(count as i32);
         }
-    } else {
-        ui.set_in_detail_view(false);
-        match library.list_artists() {
-            Ok(artists) => state.models.artists.set_artists(artists),
-            Err(err) => error!(%err, "Error cargando artistas"),
+        ViewPayload::Artists(artists) => {
+            if state.active_section != "artists" || state.detail_artist.is_some() {
+                return;
+            }
+            ui.set_in_detail_view(false);
+            state.models.artists.set_artists(artists);
+        }
+        ViewPayload::ArtistDetail { name_key, tracks } => {
+            if state.active_section != "artists"
+                || state.detail_artist.as_deref() != Some(name_key.as_str())
+            {
+                return;
+            }
+            let count = tracks.len();
+            state.models.tracks.set_tracks(tracks);
+            ui.set_in_detail_view(true);
+            ui.set_detail_title(SharedString::from(i18n::display_artist_str(
+                Some(name_key.as_str()),
+                lang,
+            )));
+            ui.set_detail_subtitle(SharedString::from(i18n::track_count_label(count, lang)));
+            ui.set_track_count(count as i32);
+        }
+        ViewPayload::Playlists {
+            playlists,
+            favorites_count,
+            active_playlist_id,
+            tracks,
+        } => {
+            if state.active_section != "playlists" {
+                return;
+            }
+            state.active_playlist_id = active_playlist_id;
+            let active_name = apply_playlists_sidebar_data(ui, state, playlists, favorites_count)
+                .unwrap_or_default();
+            ui.set_detail_title(SharedString::from(active_name));
+            ui.set_track_count(tracks.len() as i32);
+            state.models.tracks.set_tracks(tracks);
+        }
+        ViewPayload::Settings { folders } => {
+            let items: Vec<FolderItem> = folders
+                .into_iter()
+                .map(|p| FolderItem {
+                    path: SharedString::from(p.to_string_lossy().into_owned()),
+                })
+                .collect();
+            state.models.folders.set_vec(items);
         }
     }
 }
@@ -362,85 +718,15 @@ fn refresh_playlists_list(
     state: &mut AppState,
     library: &LibraryStore,
 ) -> Option<String> {
-    let lang = state.lang();
     let favorites_count = library
         .list_favorite_track_ids()
         .map(|s| s.len())
         .unwrap_or(0);
-    let favorites_name = i18n::favorites_playlist_name(lang);
-
     match library.list_playlists() {
-        Ok(playlists) => {
-            let valid_user_selection = state.active_playlist_id.is_some_and(|id| {
-                id == FAVORITES_PLAYLIST_ID || playlists.iter().any(|p| p.id == id)
-            });
-            if !valid_user_selection {
-                state.active_playlist_id = Some(FAVORITES_PLAYLIST_ID);
-            }
-
-            let active_name = match state.active_playlist_id {
-                Some(FAVORITES_PLAYLIST_ID) => Some(favorites_name.to_owned()),
-                Some(id) => playlists
-                    .iter()
-                    .find(|p| p.id == id)
-                    .map(|p| p.name.clone()),
-                None => None,
-            };
-
-            let mut items = Vec::with_capacity(playlists.len() + 1);
-            items.push(PlaylistItem {
-                id: FAVORITES_PLAYLIST_ID as i32,
-                name: SharedString::from(favorites_name),
-                track_count_label: SharedString::from(i18n::track_count_label(
-                    favorites_count,
-                    lang,
-                )),
-                is_favorites: true,
-            });
-            for p in playlists {
-                items.push(PlaylistItem {
-                    id: p.id as i32,
-                    name: SharedString::from(p.name),
-                    track_count_label: SharedString::from(i18n::track_count_label(
-                        p.track_count as usize,
-                        lang,
-                    )),
-                    is_favorites: false,
-                });
-            }
-            state.models.playlists.set_vec(items);
-
-            let active_id = state.active_playlist_id.unwrap_or(FAVORITES_PLAYLIST_ID);
-            ui.set_active_playlist_id(active_id as i32);
-            active_name
-        }
+        Ok(playlists) => apply_playlists_sidebar_data(ui, state, playlists, favorites_count),
         Err(err) => {
             error!(%err, "Error cargando playlists");
             None
-        }
-    }
-}
-
-fn refresh_playlists_view(ui: &AppWindow, state: &mut AppState, library: &LibraryStore) {
-    let active_name = refresh_playlists_list(ui, state, library).unwrap_or_default();
-    match state.active_playlist_id {
-        Some(FAVORITES_PLAYLIST_ID) => {
-            ui.set_detail_title(SharedString::from(active_name));
-            if let Ok(tracks) = library.list_favorite_tracks() {
-                ui.set_track_count(tracks.len() as i32);
-                state.models.tracks.set_tracks(tracks);
-            }
-        }
-        Some(pid) => {
-            ui.set_detail_title(SharedString::from(active_name));
-            if let Ok(tracks) = library.list_playlist_tracks(pid) {
-                ui.set_track_count(tracks.len() as i32);
-                state.models.tracks.set_tracks(tracks);
-            }
-        }
-        None => {
-            ui.set_detail_title(SharedString::from(""));
-            state.models.tracks.set_tracks(Vec::new());
         }
     }
 }
@@ -457,22 +743,9 @@ fn refresh_folders_view(state: &AppState, library: &LibraryStore) {
     }
 }
 
-fn refresh_active_view(ui: &AppWindow, state: &mut AppState, library: &LibraryStore) {
-    refresh_library_count(ui, library);
-    match state.active_section.as_str() {
-        "albums" => refresh_albums_view(ui, state, library),
-        "artists" => refresh_artists_view(ui, state, library),
-        "playlists" => refresh_playlists_view(ui, state, library),
-        "settings" => refresh_folders_view(state, library),
-        _ => refresh_songs_view(ui, state, library),
-    }
-}
-
-fn persist_session(state: &AppState, library: &RefCell<LibraryStore>, scrub: &ScrubState) {
+fn persist_session(state: &AppState, scrub: &ScrubState) {
     let snapshot = state.snapshot_session(scrub.last_position_ms.load(Ordering::Acquire));
-    if let Err(err) = library.borrow_mut().save_session_state(&snapshot) {
-        warn!(%err, "No se pudo guardar el estado de sesión");
-    }
+    state.session_saver.schedule(snapshot);
 }
 
 fn open_confirm_dialog(
@@ -490,25 +763,20 @@ fn open_confirm_dialog(
     ui.set_confirm_dialog_open(true);
 }
 
-fn sync_after_library_removal(
+fn sync_after_library_removal_snapshot(
     ui: &AppWindow,
     ui_weak: &Weak<AppWindow>,
     state: &mut AppState,
-    library: &RefCell<LibraryStore>,
     engine: &RodioAudioEngine,
     scrub: &ScrubState,
+    snapshot: RemovalSnapshot,
 ) {
     let lang = state.lang();
-    let (remaining_tracks, remaining_favorites) = {
-        let lib = library.borrow();
-        (
-            lib.list_tracks().unwrap_or_default(),
-            lib.list_favorite_track_ids().unwrap_or_default(),
-        )
-    };
-    let remaining_ids: std::collections::HashSet<i64> =
-        remaining_tracks.iter().map(|t| t.id).collect();
-    state.models.tracks.set_favorites(remaining_favorites);
+    let remaining_ids = snapshot.remaining_ids;
+    state
+        .models
+        .tracks
+        .set_favorites(snapshot.remaining_favorites);
 
     let active_removed = state
         .active_track_id
@@ -516,6 +784,7 @@ fn sync_after_library_removal(
     if active_removed || remaining_ids.is_empty() {
         dispatch_engine_command(engine, PlayerCommand::Stop);
         scrub.reset();
+        state.pending_resume_position_ms = None;
         state.queue.clear();
         state.active_track_id = None;
         state.active_artwork_hash = None;
@@ -539,6 +808,11 @@ fn sync_after_library_removal(
         if let Some(os_media) = state.os_media.as_mut() {
             os_media.sync_playback(PlaybackState::Stopped, 0);
         }
+        if let Some(taskbar_controls) = state.taskbar_controls.as_mut() {
+            taskbar_controls.sync_track(None, lang);
+            taskbar_controls.sync_playback(PlaybackState::Stopped);
+        }
+        state.sync_floating_player_from_ui(ui);
     } else {
         let filtered: Vec<Track> = state
             .queue
@@ -554,13 +828,17 @@ fn sync_after_library_removal(
 
     state.detail_album = None;
     state.detail_artist = None;
-    {
-        let lib = library.borrow();
-        refresh_folders_view(state, &lib);
-        refresh_playlists_list(ui, state, &lib);
-        refresh_active_view(ui, state, &lib);
-    }
-    persist_session(state, library, scrub);
+    let folder_items: Vec<FolderItem> = snapshot
+        .folders
+        .into_iter()
+        .map(|p| FolderItem {
+            path: SharedString::from(p.to_string_lossy().into_owned()),
+        })
+        .collect();
+    state.models.folders.set_vec(folder_items);
+    apply_playlists_sidebar_data(ui, state, snapshot.playlists, snapshot.favorites_count);
+    schedule_active_view_refresh(ui, state);
+    persist_session(state, scrub);
     schedule_queue_sync(ui_weak);
 }
 
@@ -572,9 +850,52 @@ fn format_scan_summary(progress: &ScanProgress, lang: EffectiveLang) -> String {
     i18n::scan_summary_text(progress, lang)
 }
 
+thread_local! {
+    static UI_WEAK_FOR_ENGINE: RefCell<Option<Weak<AppWindow>>> = const { RefCell::new(None) };
+}
+
 fn dispatch_engine_command(engine: &RodioAudioEngine, command: PlayerCommand) {
-    if let Err(err) = engine.send_command(command) {
-        error!(%err, "No se pudo enviar comando al motor de audio");
+    let err = match engine.send_command(command.clone()) {
+        Ok(()) => return,
+        Err(err) => err,
+    };
+    error!(%err, "No se pudo enviar comando al motor de audio");
+
+    if matches!(err, AudioEngineError::ChannelClosed) {
+        let restart_res = engine.restart();
+        let retry_res = if restart_res.is_ok() {
+            engine.send_command(command)
+        } else {
+            Ok(())
+        };
+
+        UI_WEAK_FOR_ENGINE.with(|slot| {
+            let Some(ui_weak) = slot.borrow().clone() else {
+                return;
+            };
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let lang =
+                i18n::resolve_language(LanguagePref::from_code(ui.get_language_pref().as_str()));
+            match (&restart_res, &retry_res) {
+                (Ok(()), Ok(())) => {
+                    ui.set_error_message(SharedString::from(i18n::audio_engine_restarted(lang)));
+                }
+                (Err(r_err), _) => {
+                    error!(%r_err, "No se pudo reiniciar el motor de audio");
+                    ui.set_error_message(SharedString::from(i18n::audio_engine_restart_failed(
+                        r_err, lang,
+                    )));
+                }
+                (Ok(()), Err(s_err)) => {
+                    error!(%s_err, "Falló el reenvío tras reiniciar el motor de audio");
+                    ui.set_error_message(SharedString::from(i18n::audio_engine_restart_failed(
+                        s_err, lang,
+                    )));
+                }
+            }
+        });
     }
 }
 
@@ -617,22 +938,23 @@ fn spawn_ui_bridge(
                             ui.invoke_playback_state_synced(encoded);
                         }
                         PlayerEvent::TrackLoaded { path, duration_ms } => {
-                            scrub.reset();
-                            scrub
-                                .current_duration_ms
-                                .store(duration_ms, Ordering::Release);
+                            scrub.clear_scrub_guard();
+                            if duration_ms > 0 {
+                                scrub
+                                    .current_duration_ms
+                                    .store(duration_ms, Ordering::Release);
+                                ui.set_duration_text(SharedString::from(format_duration_ms(
+                                    duration_ms,
+                                )));
+                            }
                             if ui.get_current_title().is_empty() {
                                 ui.set_current_title(SharedString::from(title_from_path(
                                     &path, lang,
                                 )));
                             }
-                            ui.set_elapsed_text(SharedString::from("0:00"));
-                            ui.set_duration_text(SharedString::from(format_duration_ms(
-                                duration_ms,
-                            )));
-                            ui.set_progress(0.0);
                             ui.set_error_message(SharedString::from(""));
                             ui.invoke_playback_state_synced(1);
+                            ui.invoke_track_loaded_synced();
                         }
                         PlayerEvent::Progress {
                             position_ms,
@@ -657,8 +979,14 @@ fn spawn_ui_bridge(
                                     .clamp(0.0, 1.0)
                                     as f32;
                                 ui.set_progress(ratio);
+                                if ui.get_floating_player_open() {
+                                    ui.invoke_floating_sync_progress(ratio);
+                                }
                             } else {
                                 ui.set_progress(0.0);
+                                if ui.get_floating_player_open() {
+                                    ui.invoke_floating_sync_progress(0.0);
+                                }
                             }
                             ui.set_elapsed_text(SharedString::from(format_duration_ms(
                                 position_ms,
@@ -678,9 +1006,9 @@ fn spawn_ui_bridge(
                         }
                         PlayerEvent::Error(message) => {
                             warn!(%message, "Error emitido por el motor de audio");
-                            ui.set_error_message(SharedString::from(i18n::map_audio_error(
-                                &message, lang,
-                            )));
+                            ui.invoke_playback_error_received(SharedString::from(
+                                i18n::map_audio_error(&message, lang),
+                            ));
                         }
                     }
                 });
@@ -698,52 +1026,50 @@ struct AppContext {
     scrub: ScrubState,
     thumb_rx: Receiver<ThumbResult>,
     theme_rx: Receiver<ThemeUpdate>,
-    scanning: Arc<AtomicBool>,
+    db_rx: Receiver<DbResult>,
+    search_debounce_timer: Rc<Timer>,
+    scan_queue: Rc<RefCell<ScanQueue>>,
 }
 
-fn start_folder_scan_ui(
+fn spawn_scan_worker_ui(
     ui: &AppWindow,
     ui_weak: Weak<AppWindow>,
-    library: &Rc<RefCell<LibraryStore>>,
     library_paths: &LibraryPaths,
-    scanning: &Arc<AtomicBool>,
     lang: EffectiveLang,
     folder: PathBuf,
+    cancel: Arc<AtomicBool>,
 ) {
-    if scanning
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        ui.set_scan_status(SharedString::from(i18n::scan_already_running(lang)));
-        return;
-    }
-
-    if let Err(err) = library.borrow_mut().add_library_folder(&folder) {
-        warn!(%err, "No se pudo persistir carpeta de biblioteca");
-    }
-
     ui.set_is_scanning(true);
     ui.set_scan_progress(0.0);
-    ui.set_scan_status(SharedString::from(i18n::scan_preparing(lang)));
+    ui.invoke_show_status_toast(SharedString::from(i18n::scan_preparing(lang)));
 
-    let scan_rx = match spawn_folder_scan(library_paths.clone(), folder) {
+    let scanned_folder = folder.to_string_lossy().into_owned();
+    let scan_rx = match spawn_folder_scan_cancellable(library_paths.clone(), folder, cancel, true) {
         Ok(rx) => rx,
         Err(err) => {
-            scanning.store(false, Ordering::Release);
             ui.set_is_scanning(false);
-            ui.set_scan_status(SharedString::from(""));
+            ui.invoke_clear_status_toast();
             ui.set_error_message(SharedString::from(i18n::err_scan_start(&err, lang)));
+            let done_weak = ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = done_weak.upgrade() {
+                    ui.invoke_scan_finished();
+                }
+            });
             return;
         }
     };
 
-    let observer_scanning = Arc::clone(scanning);
     let _ = thread::Builder::new()
         .name("resona-scan-observer".into())
         .spawn(move || {
             let mut last_refresh_indexed: usize = 0;
-            while let Ok(event) = scan_rx.recv() {
-                match event {
+            let event_ui_weak = ui_weak.clone();
+            let abrupt_ui_weak = ui_weak.clone();
+            let finish_ui_weak = ui_weak;
+            observe_scan_channel(
+                scan_rx,
+                move |event| match event {
                     ScanEvent::Progress(progress) => {
                         let should_refresh =
                             progress.indexed.saturating_sub(last_refresh_indexed) >= 100;
@@ -751,7 +1077,7 @@ fn start_folder_scan_ui(
                             last_refresh_indexed = progress.indexed;
                         }
                         let (ratio, text) = format_scan_progress(&progress, lang);
-                        let ui_weak = ui_weak.clone();
+                        let ui_weak = event_ui_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak.upgrade() {
                                 ui.set_scan_progress(ratio);
@@ -763,44 +1089,176 @@ fn start_folder_scan_ui(
                         });
                     }
                     ScanEvent::Completed(summary) => {
-                        observer_scanning.store(false, Ordering::Release);
                         let text = format_scan_summary(&summary, lang);
-                        let ui_weak = ui_weak.clone();
+                        let notify_folder = (summary.indexed > 0).then(|| scanned_folder.clone());
+                        let ui_weak = event_ui_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak.upgrade() {
                                 ui.set_is_scanning(false);
                                 ui.set_scan_progress(1.0);
-                                ui.set_scan_status(SharedString::from(text));
+                                ui.invoke_show_status_toast(SharedString::from(text));
                                 ui.invoke_search_changed(ui.get_search_query());
+                                if let Some(folder) = notify_folder {
+                                    ui.invoke_folder_scan_completed(SharedString::from(folder));
+                                }
                             }
                         });
-                        break;
                     }
-                    ScanEvent::Failed(message) => {
-                        observer_scanning.store(false, Ordering::Release);
-                        let error_text = i18n::err_scan_failed(&message, lang);
-                        let ui_weak = ui_weak.clone();
+                    ScanEvent::Cancelled(_) => {
+                        let ui_weak = event_ui_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak.upgrade() {
                                 ui.set_is_scanning(false);
                                 ui.set_scan_progress(0.0);
-                                ui.set_scan_status(SharedString::from(""));
+                                ui.invoke_clear_status_toast();
+                                ui.invoke_search_changed(ui.get_search_query());
+                            }
+                        });
+                    }
+                    ScanEvent::Failed(message) => {
+                        let error_text = i18n::err_scan_failed(&message, lang);
+                        let ui_weak = event_ui_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_is_scanning(false);
+                                ui.set_scan_progress(0.0);
+                                ui.invoke_clear_status_toast();
                                 ui.set_error_message(SharedString::from(error_text));
                             }
                         });
-                        break;
                     }
-                }
-            }
-            observer_scanning.store(false, Ordering::Release);
+                },
+                move || {
+                    warn!("El hilo escáner terminó sin evento final; restableciendo estado");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = abrupt_ui_weak.upgrade() {
+                            ui.set_is_scanning(false);
+                            ui.set_scan_progress(0.0);
+                            ui.invoke_clear_status_toast();
+                        }
+                    });
+                },
+                move || {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = finish_ui_weak.upgrade() {
+                            ui.invoke_scan_finished();
+                        }
+                    });
+                },
+            );
         });
+}
+
+fn enqueue_folder_scan_ui(
+    ui: &AppWindow,
+    ui_weak: Weak<AppWindow>,
+    library: &Rc<RefCell<LibraryStore>>,
+    library_paths: &LibraryPaths,
+    scan_queue: &Rc<RefCell<ScanQueue>>,
+    lang: EffectiveLang,
+    folder: PathBuf,
+) {
+    // Guardar SIEMPRE la carpeta primero, aunque ya haya otro escaneo activo.
+    if let Err(err) = library.borrow_mut().add_library_folder(&folder) {
+        warn!(%err, "No se pudo persistir carpeta de biblioteca");
+    }
+
+    if let Some((next_folder, cancel)) = scan_queue.borrow_mut().enqueue(folder) {
+        spawn_scan_worker_ui(ui, ui_weak, library_paths, lang, next_folder, cancel);
+    } else {
+        ui.invoke_show_status_toast(SharedString::from(i18n::scan_already_running(lang)));
+    }
 }
 
 fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
+        let toast_hide_timer = Rc::new(Timer::default());
+        let toast_clear_timer = Rc::new(Timer::default());
+        let toast_generation = Rc::new(Cell::new(0u64));
+
+        {
+            let ui_weak = ui.as_weak();
+            let hide_timer = Rc::clone(&toast_hide_timer);
+            let clear_timer = Rc::clone(&toast_clear_timer);
+            let generation = Rc::clone(&toast_generation);
+            ui.on_show_status_toast(move |text| {
+                let Some(ui) = ui_weak.upgrade() else {
+                    return;
+                };
+                hide_timer.stop();
+                clear_timer.stop();
+                let current_gen = generation.get().wrapping_add(1);
+                generation.set(current_gen);
+
+                if text.is_empty() {
+                    ui.set_scan_status_visible(false);
+                    ui.set_scan_status(SharedString::from(""));
+                    return;
+                }
+
+                ui.set_scan_status(text);
+                ui.set_scan_status_visible(true);
+
+                if !ui.get_is_scanning() {
+                    let hide_ui_weak = ui_weak.clone();
+                    let fade_clear_timer = Rc::clone(&clear_timer);
+                    let fade_generation = Rc::clone(&generation);
+                    hide_timer.start(
+                        TimerMode::SingleShot,
+                        Duration::from_millis(STATUS_TOAST_DURATION_MS),
+                        move || {
+                            if fade_generation.get() != current_gen {
+                                return;
+                            }
+                            let Some(ui) = hide_ui_weak.upgrade() else {
+                                return;
+                            };
+                            if ui.get_is_scanning() {
+                                return;
+                            }
+                            ui.set_scan_status_visible(false);
+
+                            let clear_ui_weak = hide_ui_weak.clone();
+                            let clear_generation = Rc::clone(&fade_generation);
+                            fade_clear_timer.start(
+                                TimerMode::SingleShot,
+                                Duration::from_millis(STATUS_TOAST_FADE_MS),
+                                move || {
+                                    if clear_generation.get() != current_gen {
+                                        return;
+                                    }
+                                    if let Some(ui) = clear_ui_weak.upgrade()
+                                        && !ui.get_is_scanning()
+                                    {
+                                        ui.set_scan_status(SharedString::from(""));
+                                    }
+                                },
+                            );
+                        },
+                    );
+                }
+            });
+        }
+
+        {
+            let ui_weak = ui.as_weak();
+            ui.on_clear_status_toast(move || {
+                toast_hide_timer.stop();
+                toast_clear_timer.stop();
+                toast_generation.set(toast_generation.get().wrapping_add(1));
+                if let Some(ui) = ui_weak.upgrade()
+                    && !ui.get_is_scanning()
+                {
+                    ui.set_scan_status_visible(false);
+                    ui.set_scan_status(SharedString::from(""));
+                }
+            });
+        }
+    }
+
+    {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         ui.on_section_selected(move |section_id| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -818,7 +1276,141 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             ui.set_active_section(section_id);
             ui.set_section_title(SharedString::from(title));
             ui.set_section_subtitle(SharedString::from(subtitle));
-            refresh_active_view(&ui, &mut state, &library.borrow());
+            schedule_active_view_refresh(&ui, &mut state);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = Rc::clone(&ctx.state);
+        let engine = Arc::clone(&ctx.engine);
+        let scrub = ctx.scrub.clone();
+        let db_rx = ctx.db_rx.clone();
+        ui.on_drain_library_updates(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut state = state.borrow_mut();
+            for result in db_rx.try_iter() {
+                match result {
+                    DbResult::ViewLoaded {
+                        generation,
+                        total_library_count,
+                        payload,
+                    } => {
+                        if generation != state.view_generation {
+                            continue;
+                        }
+                        ui.set_library_track_count(total_library_count as i32);
+                        apply_view_payload(&ui, &mut state, payload);
+                    }
+                    DbResult::SingleFileImported { result } => {
+                        let lang = state.lang();
+                        match result {
+                            Ok(snapshot) => {
+                                ui.set_library_track_count(snapshot.total_library_count as i32);
+                                if matches!(state.active_section.as_str(), "songs" | "home")
+                                    && ui.get_search_query().trim().is_empty()
+                                {
+                                    state
+                                        .models
+                                        .tracks
+                                        .set_tracks(snapshot.sorted_tracks.clone());
+                                    ui.set_track_count(snapshot.sorted_tracks.len() as i32);
+                                }
+                                schedule_active_view_refresh(&ui, &mut state);
+
+                                let start_idx = snapshot
+                                    .sorted_tracks
+                                    .iter()
+                                    .position(|t| t.id == snapshot.track.id);
+                                state.queue.set_tracks(snapshot.sorted_tracks, start_idx);
+                                state.auto_advancing = false;
+                                state.consecutive_load_failures = 0;
+                                state.pending_resume_position_ms = None;
+                                scrub.reset();
+                                scrub
+                                    .current_duration_ms
+                                    .store(snapshot.track.duration_ms, Ordering::Release);
+                                state.display_track(&ui, &snapshot.track);
+                                dispatch_engine_command(
+                                    &engine,
+                                    PlayerCommand::LoadAndPlay(snapshot.track.path),
+                                );
+                                persist_session(&state, &scrub);
+                                schedule_queue_sync_and_follow(&ui_weak);
+                            }
+                            Err(err) => {
+                                warn!(%err, "No se pudo importar archivo de audio");
+                                ui.set_error_message(SharedString::from(i18n::err_library(
+                                    &err, lang,
+                                )));
+                            }
+                        }
+                    }
+                    DbResult::FolderTracksLoaded {
+                        total_library_count,
+                        tracks,
+                    } => {
+                        ui.set_library_track_count(total_library_count as i32);
+                        if !state.queue.is_empty()
+                            && !tracks.is_empty()
+                            && state.queue.insert_new_tracks(tracks) > 0
+                        {
+                            schedule_queue_sync(&ui_weak);
+                        }
+                    }
+                    DbResult::FolderRemoved { result } => {
+                        let lang = state.lang();
+                        match result {
+                            Ok(snapshot) => {
+                                ui.invoke_show_status_toast(SharedString::from(
+                                    i18n::folder_removed_status(snapshot.removed, lang),
+                                ));
+                                sync_after_library_removal_snapshot(
+                                    &ui, &ui_weak, &mut state, &engine, &scrub, snapshot,
+                                );
+                            }
+                            Err(err) => {
+                                warn!(%err, "No se pudo quitar carpeta");
+                                ui.set_error_message(SharedString::from(i18n::err_remove_folder(
+                                    &err, lang,
+                                )));
+                            }
+                        }
+                    }
+                    DbResult::LibraryCleared { result } => {
+                        let lang = state.lang();
+                        match result {
+                            Ok(snapshot) => {
+                                ui.invoke_show_status_toast(SharedString::from(
+                                    i18n::library_cleared_status(snapshot.removed, lang),
+                                ));
+                                sync_after_library_removal_snapshot(
+                                    &ui, &ui_weak, &mut state, &engine, &scrub, snapshot,
+                                );
+                            }
+                            Err(err) => {
+                                warn!(%err, "No se pudo vaciar biblioteca");
+                                ui.set_error_message(SharedString::from(i18n::err_remove_folder(
+                                    &err, lang,
+                                )));
+                            }
+                        }
+                    }
+                    DbResult::Error {
+                        generation,
+                        message,
+                    } => {
+                        if generation != 0 && generation != state.view_generation {
+                            continue;
+                        }
+                        let lang = state.lang();
+                        error!(%message, "Error cargando datos de biblioteca");
+                        ui.set_error_message(SharedString::from(i18n::err_library(&message, lang)));
+                    }
+                }
+            }
         });
     }
 
@@ -844,9 +1436,11 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                             state.models.tracks.notify_cover_ready(&hash);
                             state.models.albums.notify_cover_ready(&hash);
                             state.models.artists.notify_cover_ready(&hash);
+                            state.models.queue.notify_cover_ready(&hash);
                             if state.active_artwork_hash.as_deref() == Some(hash.as_str()) {
                                 ui.set_has_current_cover(true);
                                 ui.set_current_cover(image);
+                                state.sync_floating_player_from_ui(&ui);
                             }
                         } else {
                             state.models.covers.borrow_mut().mark_missing(&decoded.hash);
@@ -884,6 +1478,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     }
                 }
                 state.apply_current_theme(&ui);
+                state.sync_floating_player_from_ui(&ui);
             }
         });
     }
@@ -891,7 +1486,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let scrub = ctx.scrub.clone();
         ui.on_toggle_dark_mode(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -901,14 +1495,13 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             state.dark_mode = !state.dark_mode;
             ui.set_dark_mode(state.dark_mode);
             state.apply_current_theme(&ui);
-            persist_session(&state, &library, &scrub);
+            persist_session(&state, &scrub);
         });
     }
 
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let scrub = ctx.scrub.clone();
         ui.on_toggle_dynamic_color(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -918,7 +1511,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             state.dynamic_color = !state.dynamic_color;
             ui.set_dynamic_color(state.dynamic_color);
             state.apply_current_theme(&ui);
-            persist_session(&state, &library, &scrub);
+            persist_session(&state, &scrub);
         });
     }
 
@@ -959,12 +1552,17 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             state.models.tracks.refresh_language();
             state.models.albums.refresh_language();
             state.models.artists.refresh_language();
+            state.models.queue.refresh_language();
+            if let Some(mut taskbar_controls) = state.taskbar_controls.take() {
+                taskbar_controls.sync_language(effective, state.queue.current());
+                state.taskbar_controls = Some(taskbar_controls);
+            }
             let lib = library.borrow();
             refresh_playlists_list(&ui, &mut state, &lib);
-            refresh_active_view(&ui, &mut state, &lib);
-            state.sync_queue_model();
             drop(lib);
-            persist_session(&state, &library, &scrub);
+            schedule_active_view_refresh(&ui, &mut state);
+            state.sync_queue_model();
+            persist_session(&state, &scrub);
         });
     }
 
@@ -985,9 +1583,23 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     }
 
     {
+        let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        ui.on_sync_queue_ui(move || {
-            state.borrow().sync_queue_model();
+        ui.on_sync_queue_ui(move |follow_current| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let (is_open, current_pos) = {
+                let state = state.borrow();
+                state.sync_queue_model();
+                (state.queue_open, state.queue.current_position())
+            };
+            if follow_current
+                && is_open
+                && let Some(pos) = current_pos
+            {
+                ui.invoke_scroll_queue_to_row(pos as i32, false);
+            }
         });
     }
 
@@ -1011,13 +1623,230 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             if let Some(os_media) = state.os_media.as_mut() {
                 os_media.sync_playback(playback_state, pos);
             }
+            if let Some(taskbar_controls) = state.taskbar_controls.as_mut() {
+                taskbar_controls.sync_playback(playback_state);
+            }
+            if state.floating_player_open
+                && let Some(floating) = &state.floating_player
+            {
+                floating.set_is_playing(playback_state == PlaybackState::Playing);
+            }
         });
     }
 
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
+        ui.on_floating_sync_progress(move |ratio| {
+            let state = state.borrow();
+            if state.floating_player_open
+                && let Some(floating) = &state.floating_player
+            {
+                floating.set_progress(ratio);
+                if let Some(ui) = ui_weak.upgrade() {
+                    floating.set_elapsed_text(ui.get_elapsed_text());
+                    floating.set_duration_text(ui.get_duration_text());
+                }
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = Rc::clone(&ctx.state);
+        ui.on_toggle_floating_player(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let currently_open = state.borrow().floating_player_open;
+            if currently_open {
+                let mut state = state.borrow_mut();
+                close_floating_and_unhide_main(&ui, &mut state, true);
+                return;
+            }
+
+            let needs_create = state.borrow().floating_player.is_none();
+            if needs_create {
+                let floating = match FloatingPlayerWindow::new() {
+                    Ok(window) => window,
+                    Err(err) => {
+                        warn!(%err, "No se pudo crear la ventana del reproductor flotante");
+                        return;
+                    }
+                };
+
+                let prev_ui = ui_weak.clone();
+                floating.on_previous_track(move || {
+                    if let Some(ui) = prev_ui.upgrade() {
+                        ui.invoke_previous_track();
+                    }
+                });
+                let play_ui = ui_weak.clone();
+                floating.on_toggle_play(move || {
+                    if let Some(ui) = play_ui.upgrade() {
+                        ui.invoke_toggle_play();
+                    }
+                });
+                let next_ui = ui_weak.clone();
+                floating.on_next_track(move || {
+                    if let Some(ui) = next_ui.upgrade() {
+                        ui.invoke_next_track();
+                    }
+                });
+                let seek_ui = ui_weak.clone();
+                floating.on_seek_requested(move |ratio| {
+                    if let Some(ui) = seek_ui.upgrade() {
+                        ui.invoke_seek_requested(ratio);
+                    }
+                });
+                let layout_ui = ui_weak.clone();
+                let layout_state = Rc::clone(&state);
+                floating.on_toggle_layout(move || {
+                    let Some(ui) = layout_ui.upgrade() else {
+                        return;
+                    };
+                    let (phys_w, phys_h) = detect_monitor_physical_size(&ui);
+                    let sf = ui.window().scale_factor();
+                    let mut st = layout_state.borrow_mut();
+                    let next = !st.floating_compact_horizontal;
+                    st.floating_compact_horizontal = next;
+                    let (max_w, max_h) =
+                        compute_floating_max_logical_size(phys_w, phys_h, sf, next);
+                    let (target_w, target_h) =
+                        compute_floating_target_logical_size(max_w, max_h, next);
+                    if let Some(floating) = &st.floating_player {
+                        floating.set_compact_horizontal(next);
+                        floating.set_max_window_width(max_w);
+                        floating.set_max_window_height(max_h);
+                        floating
+                            .window()
+                            .set_size(slint::LogicalSize::new(target_w, target_h));
+                    }
+                });
+                let close_ui = ui_weak.clone();
+                let close_state = Rc::clone(&state);
+                floating.on_close_requested(move || {
+                    if let Some(ui) = close_ui.upgrade() {
+                        let mut st = close_state.borrow_mut();
+                        close_floating_and_unhide_main(&ui, &mut st, true);
+                    }
+                });
+                let win_close_ui = ui_weak.clone();
+                let win_close_state = Rc::clone(&state);
+                floating.window().on_close_requested(move || {
+                    if let Some(ui) = win_close_ui.upgrade() {
+                        let mut st = win_close_state.borrow_mut();
+                        close_floating_and_unhide_main(&ui, &mut st, false);
+                    }
+                    CloseRequestResponse::HideWindow
+                });
+
+                state.borrow_mut().floating_player = Some(floating);
+            }
+
+            let (phys_w, phys_h) = detect_monitor_physical_size(&ui);
+            let mut st = state.borrow_mut();
+            let compact = st.floating_compact_horizontal;
+            let (max_w, max_h) = compute_floating_max_logical_size(
+                phys_w,
+                phys_h,
+                ui.window().scale_factor(),
+                compact,
+            );
+            let (target_w, target_h) = compute_floating_target_logical_size(max_w, max_h, compact);
+
+            st.floating_player_open = true;
+            ui.set_floating_player_open(true);
+            let palette = st.current_palette();
+            if let Some(floating) = &st.floating_player {
+                floating.set_compact_horizontal(compact);
+                floating.set_max_window_width(max_w);
+                floating.set_max_window_height(max_h);
+                floating
+                    .window()
+                    .set_size(slint::LogicalSize::new(target_w, target_h));
+                apply_palette_to_floating(floating, &palette);
+            }
+            st.sync_floating_player_from_ui(&ui);
+            let shown = match &st.floating_player {
+                Some(floating) => floating.show(),
+                None => return,
+            };
+            match shown {
+                Ok(()) => {
+                    // Ocultar la principal solo después de mostrar la flotante para mantener vivo el bucle.
+                    if let Err(err) = ui.hide() {
+                        warn!(%err, "No se pudo ocultar la ventana principal");
+                    }
+                }
+                Err(err) => {
+                    warn!(%err, "No se pudo mostrar el reproductor flotante");
+                    st.floating_player_open = false;
+                    ui.set_floating_player_open(false);
+                }
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&ctx.state);
+        let engine = Arc::clone(&ctx.engine);
+        ui.on_taskbar_reattach(move || {
+            let mut state = state.borrow_mut();
+            let lang = state.lang();
+            let current = state.queue.current().cloned();
+            if let Some(taskbar_controls) = state.taskbar_controls.as_mut() {
+                taskbar_controls.on_taskbar_created(engine.state(), current.as_ref(), lang);
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = Rc::clone(&ctx.state);
+        ui.on_track_loaded_synced(move || {
+            let mut state = state.borrow_mut();
+            state.auto_advancing = false;
+            state.consecutive_load_failures = 0;
+            let _ = ui_weak;
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = Rc::clone(&ctx.state);
+        let engine = Arc::clone(&ctx.engine);
+        let scrub = ctx.scrub.clone();
+        ui.on_playback_error_received(move |message| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut state = state.borrow_mut();
+            if state.auto_advancing {
+                let mut failures = state.consecutive_load_failures;
+                let next = next_track_after_auto_advance_error(&mut state.queue, &mut failures);
+                state.consecutive_load_failures = failures;
+                if let Some(next_track) = next {
+                    state.pending_resume_position_ms = None;
+                    scrub.reset();
+                    state.display_track(&ui, &next_track);
+                    ui.set_error_message(message);
+                    dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(next_track.path));
+                    persist_session(&state, &scrub);
+                    drop(state);
+                    schedule_queue_sync_and_follow(&ui_weak);
+                    return;
+                }
+                state.auto_advancing = false;
+            }
+            ui.set_error_message(message);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
         let library = Rc::clone(&ctx.library);
+        let state = Rc::clone(&ctx.state);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_os_media_play(move || {
@@ -1030,10 +1859,26 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 }
                 PlaybackState::Stopped => {
                     let mut state = state.borrow_mut();
+                    state.auto_advancing = false;
+                    state.consecutive_load_failures = 0;
                     if let Some(current) = state.queue.current().cloned() {
-                        state.display_track(&ui, &current);
-                        dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(current.path));
-                        persist_session(&state, &library, &scrub);
+                        start_playback_of_current(&ui, &mut state, &engine, &scrub, current);
+                        drop(state);
+                        schedule_queue_sync_and_follow(&ui_weak);
+                    } else {
+                        let mut list = state.models.tracks.tracks_snapshot();
+                        if list.is_empty() && ui.get_library_track_count() > 0 {
+                            list = library
+                                .borrow()
+                                .list_tracks_sorted(state.sort_field, state.sort_dir)
+                                .unwrap_or_default();
+                        }
+                        if let Some(track) = state.queue.start_from_list(list).cloned() {
+                            state.pending_resume_position_ms = None;
+                            start_playback_of_current(&ui, &mut state, &engine, &scrub, track);
+                            drop(state);
+                            schedule_queue_sync_and_follow(&ui_weak);
+                        }
                     }
                 }
                 PlaybackState::Playing => {}
@@ -1042,9 +1887,12 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     }
 
     {
+        let state = Rc::clone(&ctx.state);
         let engine = Arc::clone(&ctx.engine);
+        let scrub = ctx.scrub.clone();
         ui.on_os_media_pause(move || {
             dispatch_engine_command(&engine, PlayerCommand::Pause);
+            persist_session(&state.borrow(), &scrub);
         });
     }
 
@@ -1057,6 +1905,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
 
     {
         let ui_weak = ui.as_weak();
+        let state = Rc::clone(&ctx.state);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_os_media_seek_ms(move |position_ms| {
@@ -1072,34 +1921,79 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             };
             scrub.arm_seek_guard();
             scrub.last_position_ms.store(clamped_ms, Ordering::Release);
-            if duration_ms > 0 {
-                let ratio = (clamped_ms as f64 / duration_ms as f64).clamp(0.0, 1.0) as f32;
-                ui.set_progress(ratio);
+            apply_position_to_ui(&ui, clamped_ms, duration_ms);
+            let mut state = state.borrow_mut();
+            if engine.state() == PlaybackState::Stopped {
+                state.pending_resume_position_ms = (clamped_ms > 0).then_some(clamped_ms);
+            } else {
+                dispatch_engine_command(
+                    &engine,
+                    PlayerCommand::Seek(Duration::from_millis(clamped_ms)),
+                );
             }
-            ui.set_elapsed_text(SharedString::from(format_duration_ms(clamped_ms)));
-            dispatch_engine_command(
-                &engine,
-                PlayerCommand::Seek(Duration::from_millis(clamped_ms)),
+            persist_session(&state, &scrub);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = Rc::clone(&ctx.state);
+        let timer = Rc::clone(&ctx.search_debounce_timer);
+        ui.on_search_changed(move |_query| {
+            let timer_ui_weak = ui_weak.clone();
+            let timer_state = Rc::clone(&state);
+            timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(SEARCH_DEBOUNCE_MS),
+                move || {
+                    if let Some(ui) = timer_ui_weak.upgrade() {
+                        schedule_active_view_refresh(&ui, &mut timer_state.borrow_mut());
+                    }
+                },
             );
         });
     }
 
     {
         let ui_weak = ui.as_weak();
-        let library = Rc::clone(&ctx.library);
         let state = Rc::clone(&ctx.state);
-        ui.on_search_changed(move |_query| {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            let mut state = state.borrow_mut();
-            refresh_active_view(&ui, &mut state, &library.borrow());
+        let timer = Rc::clone(&ctx.search_debounce_timer);
+        ui.on_album_search_changed(move |_query| {
+            let timer_ui_weak = ui_weak.clone();
+            let timer_state = Rc::clone(&state);
+            timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(SEARCH_DEBOUNCE_MS),
+                move || {
+                    if let Some(ui) = timer_ui_weak.upgrade() {
+                        schedule_active_view_refresh(&ui, &mut timer_state.borrow_mut());
+                    }
+                },
+            );
         });
     }
 
     {
         let ui_weak = ui.as_weak();
-        let library = Rc::clone(&ctx.library);
+        let state = Rc::clone(&ctx.state);
+        let timer = Rc::clone(&ctx.search_debounce_timer);
+        ui.on_artist_search_changed(move |_query| {
+            let timer_ui_weak = ui_weak.clone();
+            let timer_state = Rc::clone(&state);
+            timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(SEARCH_DEBOUNCE_MS),
+                move || {
+                    if let Some(ui) = timer_ui_weak.upgrade() {
+                        schedule_active_view_refresh(&ui, &mut timer_state.borrow_mut());
+                    }
+                },
+            );
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
         ui.on_sort_by(move |field_key| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -1115,13 +2009,12 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             }
             ui.set_sort_field(SharedString::from(sort_field_key(state.sort_field)));
             ui.set_sort_ascending(state.sort_dir == SortDirection::Asc);
-            refresh_songs_view(&ui, &state, &library.borrow());
+            schedule_active_view_refresh(&ui, &mut state);
         });
     }
 
     {
         let ui_weak = ui.as_weak();
-        let library = Rc::clone(&ctx.library);
         let state = Rc::clone(&ctx.state);
         ui.on_album_selected(move |title| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -1129,13 +2022,12 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             };
             let mut state = state.borrow_mut();
             state.detail_album = Some(title.as_str().to_owned());
-            refresh_albums_view(&ui, &state, &library.borrow());
+            schedule_active_view_refresh(&ui, &mut state);
         });
     }
 
     {
         let ui_weak = ui.as_weak();
-        let library = Rc::clone(&ctx.library);
         let state = Rc::clone(&ctx.state);
         ui.on_artist_selected(move |name| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -1143,13 +2035,12 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             };
             let mut state = state.borrow_mut();
             state.detail_artist = Some(name.as_str().to_owned());
-            refresh_artists_view(&ui, &state, &library.borrow());
+            schedule_active_view_refresh(&ui, &mut state);
         });
     }
 
     {
         let ui_weak = ui.as_weak();
-        let library = Rc::clone(&ctx.library);
         let state = Rc::clone(&ctx.state);
         ui.on_back_from_detail(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -1158,14 +2049,13 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             let mut state = state.borrow_mut();
             state.detail_album = None;
             state.detail_artist = None;
-            refresh_active_view(&ui, &mut state, &library.borrow());
+            schedule_active_view_refresh(&ui, &mut state);
         });
     }
 
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_play_current_list(move || {
@@ -1177,14 +2067,17 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             if list.is_empty() {
                 return;
             }
-            state.queue.set_tracks(list, Some(0));
-            if let Some(track) = state.queue.current().cloned() {
+            state.auto_advancing = false;
+            state.consecutive_load_failures = 0;
+            state.pending_resume_position_ms = None;
+            scrub.reset();
+            if let Some(track) = state.queue.start_from_list(list).cloned() {
                 state.display_track(&ui, &track);
                 dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(track.path));
-                persist_session(&state, &library, &scrub);
+                persist_session(&state, &scrub);
             }
             drop(state);
-            schedule_queue_sync(&ui_weak);
+            schedule_queue_sync_and_follow(&ui_weak);
         });
     }
 
@@ -1206,7 +2099,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 Ok(pl) => {
                     let mut state = state.borrow_mut();
                     state.active_playlist_id = Some(pl.id);
-                    refresh_playlists_view(&ui, &mut state, &library.borrow());
+                    schedule_active_view_refresh(&ui, &mut state);
                 }
                 Err(err) => {
                     let lang = state.borrow().lang();
@@ -1218,7 +2111,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
 
     {
         let ui_weak = ui.as_weak();
-        let library = Rc::clone(&ctx.library);
         let state = Rc::clone(&ctx.state);
         ui.on_select_playlist(move |playlist_id| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -1226,7 +2118,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             };
             let mut state = state.borrow_mut();
             state.active_playlist_id = Some(i64::from(playlist_id));
-            refresh_playlists_view(&ui, &mut state, &library.borrow());
+            schedule_active_view_refresh(&ui, &mut state);
         });
     }
 
@@ -1266,8 +2158,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
         let ui_weak = ui.as_weak();
         let library = Rc::clone(&ctx.library);
         let state = Rc::clone(&ctx.state);
-        let engine = Arc::clone(&ctx.engine);
-        let scrub = ctx.scrub.clone();
+        let scan_queue = Rc::clone(&ctx.scan_queue);
         ui.on_confirm_dialog_accepted(move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -1295,58 +2186,26 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     if state.active_playlist_id == Some(pid) {
                         state.active_playlist_id = Some(FAVORITES_PLAYLIST_ID);
                     }
-                    refresh_playlists_view(&ui, &mut state, &library.borrow());
+                    schedule_active_view_refresh(&ui, &mut state);
                 }
                 PendingConfirmAction::RemoveFolder(folder) => {
-                    if let Some(watcher) = state.borrow().watcher.as_ref() {
+                    scan_queue.borrow_mut().cancel_folder(&folder);
+                    let state = state.borrow();
+                    if let Some(watcher) = state.watcher.as_ref() {
                         watcher.unwatch_folder(folder.clone());
                     }
-                    let res = library.borrow_mut().remove_library_folder(&folder);
-                    let mut state = state.borrow_mut();
-                    let lang = state.lang();
-                    match res {
-                        Ok(removed) => {
-                            ui.set_scan_status(SharedString::from(i18n::folder_removed_status(
-                                removed, lang,
-                            )));
-                            sync_after_library_removal(
-                                &ui, &ui_weak, &mut state, &library, &engine, &scrub,
-                            );
-                        }
-                        Err(err) => {
-                            warn!(%err, "No se pudo quitar carpeta");
-                            ui.set_error_message(SharedString::from(i18n::err_remove_folder(
-                                &err, lang,
-                            )));
-                        }
-                    }
+                    state.library_worker.request_remove_folder(folder);
                 }
                 PendingConfirmAction::ClearLibrary => {
+                    scan_queue.borrow_mut().cancel_all();
                     let folders = library.borrow().list_library_folders().unwrap_or_default();
-                    if let Some(watcher) = state.borrow().watcher.as_ref() {
+                    let state = state.borrow();
+                    if let Some(watcher) = state.watcher.as_ref() {
                         for folder in folders {
                             watcher.unwatch_folder(folder);
                         }
                     }
-                    let res = library.borrow_mut().clear_library();
-                    let mut state = state.borrow_mut();
-                    let lang = state.lang();
-                    match res {
-                        Ok(removed) => {
-                            ui.set_scan_status(SharedString::from(i18n::library_cleared_status(
-                                removed, lang,
-                            )));
-                            sync_after_library_removal(
-                                &ui, &ui_weak, &mut state, &library, &engine, &scrub,
-                            );
-                        }
-                        Err(err) => {
-                            warn!(%err, "No se pudo vaciar biblioteca");
-                            ui.set_error_message(SharedString::from(i18n::err_remove_folder(
-                                &err, lang,
-                            )));
-                        }
-                    }
+                    state.library_worker.request_clear_library();
                 }
             }
         });
@@ -1470,12 +2329,12 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             let mut state = state.borrow_mut();
             state.picker_track_id = None;
             ui.set_playlist_picker_open(false);
-            ui.set_scan_status(SharedString::from(i18n::track_added_to_named_playlist(
+            ui.invoke_show_status_toast(SharedString::from(i18n::track_added_to_named_playlist(
                 &chosen_name,
                 lang,
             )));
             if state.active_section == "playlists" {
-                refresh_playlists_view(&ui, &mut state, &library.borrow());
+                schedule_active_view_refresh(&ui, &mut state);
             } else {
                 refresh_playlists_list(&ui, &mut state, &library.borrow());
             }
@@ -1516,7 +2375,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     if state.active_track_id == Some(tid) {
                         ui.set_current_is_favorite(false);
                     }
-                    refresh_playlists_view(&ui, &mut state, &library.borrow());
+                    schedule_active_view_refresh(&ui, &mut state);
                 }
                 Some(pid) => {
                     let res = library.borrow_mut().remove_track_from_playlist(pid, tid);
@@ -1528,7 +2387,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                         return;
                     }
                     let mut state = state.borrow_mut();
-                    refresh_playlists_view(&ui, &mut state, &library.borrow());
+                    schedule_active_view_refresh(&ui, &mut state);
                 }
                 None => {}
             }
@@ -1559,7 +2418,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     if state.active_section == "playlists"
                         && state.active_playlist_id == Some(FAVORITES_PLAYLIST_ID)
                     {
-                        refresh_playlists_view(&ui, &mut state, &library.borrow());
+                        schedule_active_view_refresh(&ui, &mut state);
                     } else {
                         refresh_playlists_list(&ui, &mut state, &library.borrow());
                     }
@@ -1594,7 +2453,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     if state.active_section == "playlists"
                         && state.active_playlist_id == Some(FAVORITES_PLAYLIST_ID)
                     {
-                        refresh_playlists_view(&ui, &mut state, &library.borrow());
+                        schedule_active_view_refresh(&ui, &mut state);
                     } else {
                         refresh_playlists_list(&ui, &mut state, &library.borrow());
                     }
@@ -1640,9 +2499,38 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
 
     {
         let ui_weak = ui.as_weak();
+        let library_paths = ctx.library_paths.clone();
+        let scan_queue = Rc::clone(&ctx.scan_queue);
+        let state = Rc::clone(&ctx.state);
+        ui.on_scan_finished(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let next = scan_queue.borrow_mut().finish_active();
+            if let Some((folder, cancel)) = next {
+                let lang = state.borrow().lang();
+                spawn_scan_worker_ui(&ui, ui_weak.clone(), &library_paths, lang, folder, cancel);
+            } else {
+                ui.set_is_scanning(false);
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(&ctx.state);
+        ui.on_folder_scan_completed(move |folder_str| {
+            state
+                .borrow()
+                .library_worker
+                .request_folder_tracks(PathBuf::from(folder_str.as_str()));
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
         let library = Rc::clone(&ctx.library);
         let library_paths = ctx.library_paths.clone();
-        let scanning = Arc::clone(&ctx.scanning);
+        let scan_queue = Rc::clone(&ctx.scan_queue);
         let state = Rc::clone(&ctx.state);
         ui.on_folder_selected(move |folder_str| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -1653,12 +2541,12 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             if let Some(watcher) = state.borrow().watcher.as_ref() {
                 watcher.watch_folder(folder.clone());
             }
-            start_folder_scan_ui(
+            enqueue_folder_scan_ui(
                 &ui,
                 ui_weak.clone(),
                 &library,
                 &library_paths,
-                &scanning,
+                &scan_queue,
                 lang,
                 folder,
             );
@@ -1670,19 +2558,19 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
         let ui_weak = ui.as_weak();
         let library = Rc::clone(&ctx.library);
         let library_paths = ctx.library_paths.clone();
-        let scanning = Arc::clone(&ctx.scanning);
+        let scan_queue = Rc::clone(&ctx.scan_queue);
         let state = Rc::clone(&ctx.state);
         ui.on_rescan_folder(move |folder_str| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
             let lang = state.borrow().lang();
-            start_folder_scan_ui(
+            enqueue_folder_scan_ui(
                 &ui,
                 ui_weak.clone(),
                 &library,
                 &library_paths,
-                &scanning,
+                &scan_queue,
                 lang,
                 PathBuf::from(folder_str.as_str()),
             );
@@ -1743,8 +2631,10 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     let selected = rfd::FileDialog::new()
                         .set_title(i18n::file_dialog_title(lang))
                         .add_filter(
-                            "Audio (MP3, FLAC, OGG, WAV)",
-                            &["mp3", "flac", "ogg", "wav", "m4a", "aac", "opus"],
+                            "Audio (MP3, FLAC, OGG, OPUS, WAV, M4A, AAC, AIFF, ALAC)",
+                            &[
+                                "mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "aiff", "alac",
+                            ],
                         )
                         .add_filter(i18n::file_dialog_all_files(lang), &["*"])
                         .pick_file();
@@ -1766,26 +2656,14 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     }
 
     {
-        let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
-        let engine = Arc::clone(&ctx.engine);
-        let scrub = ctx.scrub.clone();
         ui.on_local_file_selected(move |path_str| {
-            if let Some(ui) = ui_weak.upgrade() {
-                let path = PathBuf::from(path_str.as_str());
-                let mut state = state.borrow_mut();
-                let track = state.models.tracks.upsert_local_file(path.clone());
-                let list = state.models.tracks.tracks_snapshot();
-                let start_idx = state.models.tracks.index_of_id(track.id);
-                state.queue.set_tracks(list, start_idx);
-                ui.set_track_count(state.models.tracks.len() as i32);
-                state.display_track(&ui, &track);
-                dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(path));
-                persist_session(&state, &library, &scrub);
-                drop(state);
-                schedule_queue_sync(&ui_weak);
-            }
+            let state = state.borrow();
+            state.library_worker.request_import_single_file(
+                PathBuf::from(path_str.as_str()),
+                state.sort_field,
+                state.sort_dir,
+            );
         });
     }
 
@@ -1811,7 +2689,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_track_double_clicked(move |track_id| {
@@ -1820,13 +2697,17 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 let list = state.models.tracks.tracks_snapshot();
                 if let Some(idx) = state.models.tracks.index_of_id(i64::from(track_id)) {
                     state.queue.set_tracks(list, Some(idx));
+                    state.auto_advancing = false;
+                    state.consecutive_load_failures = 0;
+                    state.pending_resume_position_ms = None;
+                    scrub.reset();
                     if let Some(track) = state.queue.current().cloned() {
                         state.display_track(&ui, &track);
                         dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(track.path));
-                        persist_session(&state, &library, &scrub);
+                        persist_session(&state, &scrub);
                     }
                     drop(state);
-                    schedule_queue_sync(&ui_weak);
+                    schedule_queue_sync_and_follow(&ui_weak);
                 }
             }
         });
@@ -1845,7 +2726,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 let was_empty = state.queue.is_empty();
                 let lang = state.lang();
                 state.queue.play_next(track.clone());
-                ui.set_scan_status(SharedString::from(i18n::queued_next_text(
+                ui.invoke_show_status_toast(SharedString::from(i18n::queued_next_text(
                     &track.title,
                     lang,
                 )));
@@ -1861,7 +2742,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_track_ended_received(move || {
@@ -1870,19 +2750,24 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             };
             let mut state = state.borrow_mut();
             if let Some(next_track) = state.queue.on_track_ended().cloned() {
+                state.auto_advancing = true;
+                state.consecutive_load_failures = 0;
+                state.pending_resume_position_ms = None;
+                scrub.reset();
                 state.display_track(&ui, &next_track);
                 dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(next_track.path));
-                persist_session(&state, &library, &scrub);
+                persist_session(&state, &scrub);
+            } else {
+                state.auto_advancing = false;
             }
             drop(state);
-            schedule_queue_sync(&ui_weak);
+            schedule_queue_sync_and_follow(&ui_weak);
         });
     }
 
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_queue_jump(move |queue_idx| {
@@ -1893,11 +2778,15 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             if queue_idx >= 0
                 && let Some(track) = state.queue.jump_to(queue_idx as usize).cloned()
             {
+                state.auto_advancing = false;
+                state.consecutive_load_failures = 0;
+                state.pending_resume_position_ms = None;
+                scrub.reset();
                 state.display_track(&ui, &track);
                 dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(track.path));
-                persist_session(&state, &library, &scrub);
+                persist_session(&state, &scrub);
                 drop(state);
-                schedule_queue_sync(&ui_weak);
+                schedule_queue_sync_and_follow(&ui_weak);
             }
         });
     }
@@ -1967,8 +2856,8 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     // ---- Controles de reproducción ----
     {
         let ui_weak = ui.as_weak();
-        let state = Rc::clone(&ctx.state);
         let library = Rc::clone(&ctx.library);
+        let state = Rc::clone(&ctx.state);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_toggle_play(move || {
@@ -1979,29 +2868,31 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             match engine.state() {
                 PlaybackState::Playing => {
                     dispatch_engine_command(&engine, PlayerCommand::Pause);
+                    persist_session(&state, &scrub);
                 }
                 PlaybackState::Paused => {
                     dispatch_engine_command(&engine, PlayerCommand::Play);
                 }
                 PlaybackState::Stopped => {
+                    state.auto_advancing = false;
+                    state.consecutive_load_failures = 0;
                     if let Some(current) = state.queue.current().cloned() {
-                        state.display_track(&ui, &current);
-                        dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(current.path));
-                        persist_session(&state, &library, &scrub);
+                        start_playback_of_current(&ui, &mut state, &engine, &scrub, current);
+                        drop(state);
+                        schedule_queue_sync_and_follow(&ui_weak);
                     } else {
-                        let list = state.models.tracks.tracks_snapshot();
-                        if !list.is_empty() {
-                            state.queue.set_tracks(list, Some(0));
-                            if let Some(track) = state.queue.current().cloned() {
-                                state.display_track(&ui, &track);
-                                dispatch_engine_command(
-                                    &engine,
-                                    PlayerCommand::LoadAndPlay(track.path),
-                                );
-                                persist_session(&state, &library, &scrub);
-                            }
+                        let mut list = state.models.tracks.tracks_snapshot();
+                        if list.is_empty() && ui.get_library_track_count() > 0 {
+                            list = library
+                                .borrow()
+                                .list_tracks_sorted(state.sort_field, state.sort_dir)
+                                .unwrap_or_default();
+                        }
+                        if let Some(track) = state.queue.start_from_list(list).cloned() {
+                            state.pending_resume_position_ms = None;
+                            start_playback_of_current(&ui, &mut state, &engine, &scrub, track);
                             drop(state);
-                            schedule_queue_sync(&ui_weak);
+                            schedule_queue_sync_and_follow(&ui_weak);
                         }
                     }
                 }
@@ -2012,7 +2903,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_previous_track(move || {
@@ -2020,12 +2910,16 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 return;
             };
             let mut state = state.borrow_mut();
+            state.auto_advancing = false;
+            state.consecutive_load_failures = 0;
+            state.pending_resume_position_ms = None;
+            scrub.reset();
             if let Some(track) = state.queue.previous_track().cloned() {
                 state.display_track(&ui, &track);
                 dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(track.path));
-                persist_session(&state, &library, &scrub);
+                persist_session(&state, &scrub);
                 drop(state);
-                schedule_queue_sync(&ui_weak);
+                schedule_queue_sync_and_follow(&ui_weak);
             }
         });
     }
@@ -2033,7 +2927,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_next_track(move || {
@@ -2041,12 +2934,16 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 return;
             };
             let mut state = state.borrow_mut();
+            state.auto_advancing = false;
+            state.consecutive_load_failures = 0;
+            state.pending_resume_position_ms = None;
+            scrub.reset();
             if let Some(track) = state.queue.next_track().cloned() {
                 state.display_track(&ui, &track);
                 dispatch_engine_command(&engine, PlayerCommand::LoadAndPlay(track.path));
-                persist_session(&state, &library, &scrub);
+                persist_session(&state, &scrub);
                 drop(state);
-                schedule_queue_sync(&ui_weak);
+                schedule_queue_sync_and_follow(&ui_weak);
             }
         });
     }
@@ -2054,7 +2951,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let scrub = ctx.scrub.clone();
         ui.on_toggle_shuffle(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -2064,16 +2960,15 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             let next = !state.queue.shuffle();
             state.queue.set_shuffle(next);
             ui.set_shuffle_enabled(next);
-            persist_session(&state, &library, &scrub);
+            persist_session(&state, &scrub);
             drop(state);
-            schedule_queue_sync(&ui_weak);
+            schedule_queue_sync_and_follow(&ui_weak);
         });
     }
 
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let scrub = ctx.scrub.clone();
         ui.on_toggle_repeat(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -2082,7 +2977,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             let mut state = state.borrow_mut();
             let mode = state.queue.cycle_repeat_mode();
             ui.set_repeat_mode(mode.to_index());
-            persist_session(&state, &library, &scrub);
+            persist_session(&state, &scrub);
         });
     }
 
@@ -2140,13 +3035,19 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     scrub.last_position_ms.store(target_ms, Ordering::Release);
                     ui.set_progress(clamped);
                     ui.set_elapsed_text(SharedString::from(format_duration_ms(target_ms)));
-                    dispatch_engine_command(
-                        &engine,
-                        PlayerCommand::Seek(Duration::from_millis(target_ms)),
-                    );
-                    if let Some(os_media) = state.borrow_mut().os_media.as_mut() {
+                    let mut state = state.borrow_mut();
+                    if engine.state() == PlaybackState::Stopped {
+                        state.pending_resume_position_ms = (target_ms > 0).then_some(target_ms);
+                    } else {
+                        dispatch_engine_command(
+                            &engine,
+                            PlayerCommand::Seek(Duration::from_millis(target_ms)),
+                        );
+                    }
+                    if let Some(os_media) = state.os_media.as_mut() {
                         os_media.sync_playback(engine.state(), target_ms);
                     }
+                    persist_session(&state, &scrub);
                 }
             }
         });
@@ -2155,7 +3056,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_volume_changed(move |value| {
@@ -2167,7 +3067,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 ui.set_volume(clamped);
                 ui.set_is_muted(state.is_muted);
                 dispatch_engine_command(&engine, PlayerCommand::SetVolume(clamped));
-                persist_session(&state, &library, &scrub);
+                persist_session(&state, &scrub);
             }
         });
     }
@@ -2175,7 +3075,6 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
-        let library = Rc::clone(&ctx.library);
         let engine = Arc::clone(&ctx.engine);
         let scrub = ctx.scrub.clone();
         ui.on_volume_step(move |delta| {
@@ -2187,7 +3086,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 ui.set_volume(next);
                 ui.set_is_muted(state.is_muted);
                 dispatch_engine_command(&engine, PlayerCommand::SetVolume(next));
-                persist_session(&state, &library, &scrub);
+                persist_session(&state, &scrub);
             }
         });
     }
@@ -2196,15 +3095,30 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&ctx.state);
         ui.on_toggle_queue(move || {
-            let next = {
+            let (next, current_pos) = {
                 let mut state = state.borrow_mut();
                 state.queue_open = !state.queue_open;
-                state.queue_open
+                if state.queue_open {
+                    state.now_playing_open = true;
+                }
+                (state.queue_open, state.queue.current_position())
             };
             let ui_weak = ui_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak.upgrade() {
+                    if next {
+                        ui.set_now_playing_open(true);
+                    }
                     ui.set_queue_open(next);
+                    if next && let Some(pos) = current_pos {
+                        // Diferir un tick adicional para que el layout ya tenga `visible: true` y alto real.
+                        let scroll_weak = ui_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = scroll_weak.upgrade() {
+                                ui.invoke_scroll_queue_to_row(pos as i32, true);
+                            }
+                        });
+                    }
                 }
             });
         });
@@ -2243,18 +3157,143 @@ fn attach_os_media(ui: &AppWindow) -> Option<OsMediaController> {
     })
 }
 
-fn main() -> Result<()> {
+const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+struct LogFileWriter {
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+impl std::io::Write for LogFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .file
+            .lock()
+            .map_err(|_| std::io::Error::other("log mutex poisoned"))?;
+        let written = guard.write(buf)?;
+        #[cfg(debug_assertions)]
+        {
+            let _ = std::io::stderr().write_all(&buf[..written]);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self
+            .file
+            .lock()
+            .map_err(|_| std::io::Error::other("log mutex poisoned"))?;
+        guard.flush()?;
+        #[cfg(debug_assertions)]
+        {
+            let _ = std::io::stderr().flush();
+        }
+        Ok(())
+    }
+}
+
+fn init_logging(log_path: Option<&Path>) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    if let Some(path) = log_path {
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.len() > MAX_LOG_FILE_BYTES
+        {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path);
+        }
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let shared = Arc::new(std::sync::Mutex::new(file));
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(move || LogFileWriter {
+                    file: Arc::clone(&shared),
+                })
+                .try_init();
+            return;
+        }
+    }
+
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+fn show_fatal_startup_dialog(err: &anyhow::Error, log_path: Option<&Path>, lang: EffectiveLang) {
+    error!(error = %err, "Error fatal durante el inicio");
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(i18n::fatal_startup_error_title(lang))
+        .set_description(i18n::fatal_startup_error_body(err, log_path, lang))
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+fn main() -> Result<()> {
+    let startup_lang = i18n::resolve_language(LanguagePref::Auto);
+    let library_paths = match LibraryPaths::default_system()
+        .context("No se pudieron inicializar las rutas de datos")
+    {
+        Ok(paths) => paths,
+        Err(err) => {
+            init_logging(None);
+            show_fatal_startup_dialog(&err, None, startup_lang);
+            return Err(err);
+        }
+    };
+    let log_path = library_paths.db_path.parent().map(|p| p.join("resona.log"));
+    init_logging(log_path.as_deref());
 
     info!("Iniciando Resona (Fase 7)");
 
-    let library_paths =
-        LibraryPaths::default_system().context("No se pudieron inicializar las rutas de datos")?;
-    let library = LibraryStore::open(&library_paths.db_path)
-        .context("No se pudo abrir la base de datos SQLite de la biblioteca")?;
-    let artwork_cache = ArtworkCache::new(library_paths.artwork_dir.clone())
-        .context("No se pudo inicializar el caché de carátulas")?;
+    let _instance_lock = if let Some(lock_path) = library_paths
+        .db_path
+        .parent()
+        .map(|p| p.join("resona.lock"))
+    {
+        match InstanceLock::acquire(&lock_path) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                info!(lock = %lock_path.display(), "Otra instancia de Resona ya está abierta");
+                let _ = rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_title(i18n::already_running_title(startup_lang))
+                    .set_description(i18n::already_running_body(startup_lang))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(%err, lock = %lock_path.display(), "No se pudo adquirir bloqueo de instancia única");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (library, db_recovery) = match LibraryStore::open_or_recover(&library_paths.db_path)
+        .context("No se pudo abrir la base de datos SQLite de la biblioteca")
+    {
+        Ok(res) => res,
+        Err(err) => {
+            show_fatal_startup_dialog(&err, log_path.as_deref(), startup_lang);
+            return Err(err);
+        }
+    };
+    let artwork_cache = match ArtworkCache::new(library_paths.artwork_dir.clone())
+        .context("No se pudo inicializar el caché de carátulas")
+    {
+        Ok(cache) => cache,
+        Err(err) => {
+            show_fatal_startup_dialog(&err, log_path.as_deref(), startup_lang);
+            return Err(err);
+        }
+    };
 
     let initial_folders = library.list_library_folders().unwrap_or_default();
     let initial_favorites = library.list_favorite_track_ids().unwrap_or_default();
@@ -2262,16 +3301,38 @@ fn main() -> Result<()> {
     let language_pref = LanguagePref::from_code(&session.language);
     let initial_lang = i18n::resolve_language(language_pref);
     let effective_lang = Rc::new(Cell::new(initial_lang));
-    let stored_tracks = library
+    let stored_tracks = match library
         .list_tracks_sorted(TrackSortField::Title, SortDirection::Asc)
-        .context("No se pudo consultar la biblioteca inicial")?;
+        .context("No se pudo consultar la biblioteca inicial")
+    {
+        Ok(tracks) => tracks,
+        Err(err) => {
+            show_fatal_startup_dialog(&err, log_path.as_deref(), initial_lang);
+            return Err(err);
+        }
+    };
 
     let (engine, event_rx) =
-        RodioAudioEngine::spawn().context("No se pudo iniciar el motor de audio")?;
+        match RodioAudioEngine::spawn().context("No se pudo iniciar el motor de audio") {
+            Ok(pair) => pair,
+            Err(err) => {
+                show_fatal_startup_dialog(&err, log_path.as_deref(), initial_lang);
+                return Err(err);
+            }
+        };
     let engine = Arc::new(engine);
     dispatch_engine_command(&engine, PlayerCommand::SetVolume(session.volume));
 
-    let ui = AppWindow::new().context("No se pudo crear la ventana principal de Slint")?;
+    let ui = match AppWindow::new().context("No se pudo crear la ventana principal de Slint") {
+        Ok(ui) => ui,
+        Err(err) => {
+            show_fatal_startup_dialog(&err, log_path.as_deref(), initial_lang);
+            return Err(err);
+        }
+    };
+    UI_WEAK_FOR_ENGINE.with(|slot| {
+        *slot.borrow_mut() = Some(ui.as_weak());
+    });
     i18n::apply_slint_language(initial_lang);
     ui.set_language_pref(SharedString::from(language_pref.as_code()));
     ui.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
@@ -2307,9 +3368,9 @@ fn main() -> Result<()> {
                         ));
                         match event {
                             WatchEvent::LibraryUpdated { indexed, removed } => {
-                                ui.set_scan_status(SharedString::from(i18n::library_updated_text(
-                                    indexed, removed, lang,
-                                )));
+                                ui.invoke_show_status_toast(SharedString::from(
+                                    i18n::library_updated_text(indexed, removed, lang),
+                                ));
                                 ui.invoke_search_changed(ui.get_search_query());
                             }
                             WatchEvent::Error(msg) => {
@@ -2339,9 +3400,9 @@ fn main() -> Result<()> {
     let artists_model = ArtistListModel::new(Rc::clone(&covers), Rc::clone(&effective_lang));
     let playlists_model = Rc::new(VecModel::default());
     let folders_model = Rc::new(VecModel::default());
-    let queue_model = Rc::new(VecModel::default());
+    let queue_model = QueueListModel::new(Rc::clone(&covers), Rc::clone(&effective_lang));
 
-    let mut queue = PlaybackQueue::new();
+    let mut queue = PlaybackQueue::with_seed(runtime_shuffle_seed());
     queue.set_shuffle(session.shuffle);
     queue.set_repeat_mode(session.repeat_mode);
 
@@ -2370,6 +3431,39 @@ fn main() -> Result<()> {
     ui.set_dark_mode(session.dark_mode);
     ui.set_dynamic_color(session.dynamic_color);
 
+    let session_saver = match SessionSaver::spawn(library_paths.db_path.clone())
+        .context("No se pudo iniciar el hilo de guardado de sesión")
+    {
+        Ok(saver) => saver,
+        Err(err) => {
+            show_fatal_startup_dialog(&err, log_path.as_deref(), initial_lang);
+            return Err(err);
+        }
+    };
+
+    let db_ui_weak = ui.as_weak();
+    let (library_worker, db_rx) = match LibraryWorker::spawn(
+        library_paths.db_path.clone(),
+        artwork_cache.clone(),
+        move || {
+            let ui_weak = db_ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.invoke_drain_library_updates();
+                }
+            });
+        },
+    )
+    .context("No se pudo iniciar el hilo de consultas de biblioteca")
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            show_fatal_startup_dialog(&err, log_path.as_deref(), initial_lang);
+            return Err(err);
+        }
+    };
+    let search_debounce_timer = Rc::new(Timer::default());
+
     let mut app_state = AppState {
         models: ModelsBundle {
             covers,
@@ -2395,7 +3489,14 @@ fn main() -> Result<()> {
         theme_tx: Some(theme_tx),
         artwork_cache,
         os_media,
+        taskbar_controls: None,
+        floating_player: None,
+        floating_player_open: false,
+        floating_compact_horizontal: false,
         watcher,
+        session_saver,
+        library_worker,
+        view_generation: 0,
         dark_mode: session.dark_mode,
         dynamic_color: session.dynamic_color,
         language_pref,
@@ -2404,6 +3505,9 @@ fn main() -> Result<()> {
         volume: session.volume,
         is_muted: session.volume <= 0.001,
         queue_open: false,
+        auto_advancing: false,
+        consecutive_load_failures: 0,
+        pending_resume_position_ms: None,
     };
 
     app_state.apply_current_theme(&ui);
@@ -2411,14 +3515,30 @@ fn main() -> Result<()> {
     refresh_folders_view(&app_state, &library);
     // SOLO actualizar la lista lateral de playlists sin sobrescribir `models.tracks` en "songs".
     refresh_playlists_list(&ui, &mut app_state, &library);
+    let restored_position_ms = last_track
+        .as_ref()
+        .map(|track| sanitize_restored_position_ms(session.last_position_ms, track.duration_ms))
+        .unwrap_or(0);
+    let scrub = ScrubState::new(restored_position_ms);
     if let Some(ref track) = last_track {
+        scrub
+            .current_duration_ms
+            .store(track.duration_ms, Ordering::Release);
         app_state.display_track(&ui, track);
+        apply_position_to_ui(&ui, restored_position_ms, track.duration_ms);
+        app_state.pending_resume_position_ms =
+            (restored_position_ms > 0).then_some(restored_position_ms);
+    }
+    if let Some(recovery) = db_recovery {
+        ui.set_error_message(SharedString::from(i18n::db_recovered_notice(
+            &recovery.backup_path,
+            initial_lang,
+        )));
     }
 
     let state = Rc::new(RefCell::new(app_state));
     let library = Rc::new(RefCell::new(library));
-    let scrub = ScrubState::new(session.last_position_ms);
-    let scanning = Arc::new(AtomicBool::new(false));
+    let scan_queue = Rc::new(RefCell::new(ScanQueue::new()));
 
     let bridge_handle = spawn_ui_bridge(ui.as_weak(), event_rx, scrub.clone())?;
 
@@ -2432,7 +3552,9 @@ fn main() -> Result<()> {
             scrub: scrub.clone(),
             thumb_rx,
             theme_rx,
-            scanning,
+            db_rx,
+            search_debounce_timer,
+            scan_queue,
         },
     );
 
@@ -2449,13 +3571,26 @@ fn main() -> Result<()> {
         }
     });
 
+    let close_state = Rc::clone(&state);
+    ui.window().on_close_requested(move || {
+        let mut st = close_state.borrow_mut();
+        st.floating_player_open = false;
+        if let Some(floating) = &st.floating_player {
+            let _ = floating.hide();
+        }
+        CloseRequestResponse::HideWindow
+    });
+
     let run_result = ui
         .run()
         .context("Error en el bucle de eventos de la interfaz Slint");
 
-    persist_session(&state.borrow(), &library, &scrub);
+    persist_session(&state.borrow(), &scrub);
 
     // Cerrar explícitamente canales y recursos antes de `join()`, porque `ui` aún puede retener clones de `state`.
+    UI_WEAK_FOR_ENGINE.with(|slot| {
+        slot.borrow_mut().take();
+    });
     state.borrow_mut().shutdown();
     engine.shutdown();
     drop(ui);
@@ -2478,4 +3613,131 @@ fn main() -> Result<()> {
 
     info!("Resona finalizado correctamente");
     run_result
+}
+
+#[cfg(test)]
+mod auto_advance_tests {
+    use super::*;
+
+    fn track(id: i64, name: &str) -> Track {
+        Track {
+            id,
+            path: PathBuf::from(format!("C:/music/{name}.flac")),
+            title: name.to_owned(),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            duration_ms: 1000,
+            artwork_hash: None,
+        }
+    }
+
+    #[test]
+    fn skips_broken_track_in_middle_and_stops_after_one_lap_or_repeat_one() {
+        let mut queue = PlaybackQueue::new();
+        queue.set_tracks(
+            vec![track(1, "ok1"), track(2, "broken"), track(3, "ok2")],
+            Some(1),
+        );
+        let mut failures = 0;
+        let next = next_track_after_auto_advance_error(&mut queue, &mut failures)
+            .expect("should skip broken track");
+        assert_eq!(next.id, 3);
+
+        // Con todas rotas y RepeatMode::All, se detiene tras completar una vuelta.
+        let mut all_broken = PlaybackQueue::new();
+        all_broken.set_repeat_mode(RepeatMode::All);
+        all_broken.set_tracks(
+            vec![track(1, "b1"), track(2, "b2"), track(3, "b3")],
+            Some(0),
+        );
+        let mut failures = 0;
+        assert!(next_track_after_auto_advance_error(&mut all_broken, &mut failures).is_some());
+        assert!(next_track_after_auto_advance_error(&mut all_broken, &mut failures).is_some());
+        assert!(
+            next_track_after_auto_advance_error(&mut all_broken, &mut failures).is_none(),
+            "must stop after one full lap"
+        );
+
+        // Con RepeatMode::One, no debe reintentar en bucle.
+        let mut repeat_one = PlaybackQueue::new();
+        repeat_one.set_repeat_mode(RepeatMode::One);
+        repeat_one.set_tracks(vec![track(1, "b1"), track(2, "ok2")], Some(0));
+        let mut failures = 0;
+        assert!(next_track_after_auto_advance_error(&mut repeat_one, &mut failures).is_none());
+    }
+
+    #[test]
+    fn sanitize_and_resume_command_handle_bounds_and_zero() {
+        assert_eq!(sanitize_restored_position_ms(45_000, 120_000), 45_000);
+        assert_eq!(sanitize_restored_position_ms(120_000, 120_000), 0);
+        assert_eq!(sanitize_restored_position_ms(180_000, 120_000), 0);
+        assert_eq!(sanitize_restored_position_ms(15_000, 0), 15_000);
+
+        let path = PathBuf::from("C:/music/song.flac");
+        assert_eq!(
+            play_command_for_resume(path.clone(), None),
+            PlayerCommand::LoadAndPlay(path.clone())
+        );
+        assert_eq!(
+            play_command_for_resume(path.clone(), Some(0)),
+            PlayerCommand::LoadAndPlay(path.clone())
+        );
+        assert_eq!(
+            play_command_for_resume(path.clone(), Some(32_500)),
+            PlayerCommand::LoadAndPlayAt {
+                path,
+                position: Duration::from_millis(32_500),
+            }
+        );
+    }
+
+    #[test]
+    fn compute_floating_max_logical_size_clamps_to_20_percent_and_minimum() {
+        assert_eq!(
+            compute_floating_max_logical_size(1920, 1080, 1.0, false),
+            (384.0, 216.0)
+        );
+        assert_eq!(
+            compute_floating_max_logical_size(1920, 1080, 1.25, false),
+            (307.0, 173.0)
+        );
+        assert_eq!(
+            compute_floating_max_logical_size(2560, 1440, 1.5, false),
+            (341.0, 192.0)
+        );
+        assert_eq!(
+            compute_floating_max_logical_size(400, 400, 1.0, false),
+            (FLOATING_V_MIN_WIDTH, FLOATING_V_MIN_HEIGHT)
+        );
+        assert_eq!(
+            compute_floating_max_logical_size(400, 200, 1.0, true),
+            (FLOATING_H_MIN_WIDTH, FLOATING_H_MIN_HEIGHT)
+        );
+        assert_eq!(
+            compute_floating_max_logical_size(1920, 1080, 0.0, false),
+            (384.0, 216.0)
+        );
+        assert_eq!(
+            compute_floating_target_logical_size(384.0, 216.0, false),
+            (140.0, 216.0)
+        );
+        assert_eq!(
+            compute_floating_target_logical_size(512.0, 288.0, false),
+            (164.0, 240.0)
+        );
+        assert_eq!(
+            compute_floating_target_logical_size(307.0, 173.0, false),
+            (FLOATING_V_MIN_WIDTH, 173.0)
+        );
+        assert_eq!(
+            compute_floating_target_logical_size(384.0, 216.0, true),
+            (FLOATING_H_PREF_WIDTH, FLOATING_H_PREF_HEIGHT)
+        );
+        assert_eq!(
+            compute_floating_target_logical_size(280.0, 110.0, true),
+            (280.0, 110.0)
+        );
+    }
 }

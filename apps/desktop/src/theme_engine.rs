@@ -10,7 +10,7 @@ use resona_library_db::{ArtworkCache, load_hi_res_cover_rgba};
 use slint::{Color, ComponentHandle, Weak};
 use tracing::debug;
 
-use crate::{AppWindow, Theme};
+use crate::{AppWindow, FloatingPlayerWindow, Theme};
 
 const HI_RES_COVER_MAX_DIM: u32 = 600;
 const MIN_WCAG_CONTRAST: f64 = 4.5;
@@ -73,6 +73,7 @@ pub struct ResonaPalette {
     pub tooltip_bg: RgbaColor,
     pub tooltip_text: RgbaColor,
     pub modal_backdrop: RgbaColor,
+    pub floating_controls_bg: RgbaColor,
 }
 
 fn channel_to_linear(channel: u8) -> f64 {
@@ -155,6 +156,7 @@ pub fn base_palette(dark_mode: bool) -> ResonaPalette {
             tooltip_bg: RgbaColor::rgb(0x25, 0x25, 0x30),
             tooltip_text: RgbaColor::rgb(0xf4, 0xf4, 0xf6),
             modal_backdrop: RgbaColor::rgba(0x00, 0x00, 0x00, 0x8c),
+            floating_controls_bg: RgbaColor::rgba(0x12, 0x12, 0x16, 0xa8),
         }
     } else {
         let accent = RgbaColor::rgb(0xc2, 0x4d, 0x0d);
@@ -189,6 +191,7 @@ pub fn base_palette(dark_mode: bool) -> ResonaPalette {
             tooltip_bg: RgbaColor::rgb(0x22, 0x22, 0x2b),
             tooltip_text: RgbaColor::rgb(0xf7, 0xf7, 0xfa),
             modal_backdrop: RgbaColor::rgba(0x10, 0x12, 0x1c, 0x66),
+            floating_controls_bg: RgbaColor::rgba(0xf9, 0xf9, 0xfc, 0xb8),
         }
     }
 }
@@ -272,6 +275,7 @@ pub fn extract_palettes_from_rgba(
         tooltip_bg: blend(dark_base.bg_surface_elevated, dark_elevated_raw, 0.55),
         tooltip_text: dark_text_primary,
         modal_backdrop: dark_base.modal_backdrop,
+        floating_controls_bg: dark_bg_base.with_alpha(0xa8),
     };
 
     let light_scheme = theme.schemes.light;
@@ -330,14 +334,13 @@ pub fn extract_palettes_from_rgba(
         tooltip_bg: light_base.tooltip_bg,
         tooltip_text: light_base.tooltip_text,
         modal_backdrop: light_base.modal_backdrop,
+        floating_controls_bg: light_bg_surface.with_alpha(0xb8),
     };
 
     Some((dark, light))
 }
 
-/// Aplica todos los tokens de color de `palette` sobre el singleton global `Theme`.
-pub fn apply_palette(ui: &AppWindow, palette: &ResonaPalette) {
-    let theme = ui.global::<Theme>();
+fn apply_palette_to_theme(theme: Theme<'_>, palette: &ResonaPalette) {
     theme.set_bg_base(palette.bg_base.to_slint());
     theme.set_bg_sidebar(palette.bg_sidebar.to_slint());
     theme.set_bg_surface(palette.bg_surface.to_slint());
@@ -363,6 +366,17 @@ pub fn apply_palette(ui: &AppWindow, palette: &ResonaPalette) {
     theme.set_tooltip_bg(palette.tooltip_bg.to_slint());
     theme.set_tooltip_text(palette.tooltip_text.to_slint());
     theme.set_modal_backdrop(palette.modal_backdrop.to_slint());
+    theme.set_floating_controls_bg(palette.floating_controls_bg.to_slint());
+}
+
+/// Aplica todos los tokens de color de `palette` sobre el singleton global `Theme`.
+pub fn apply_palette(ui: &AppWindow, palette: &ResonaPalette) {
+    apply_palette_to_theme(ui.global::<Theme>(), palette);
+}
+
+/// Aplica todos los tokens de color de `palette` sobre el reproductor flotante.
+pub fn apply_palette_to_floating(floating: &FloatingPlayerWindow, palette: &ResonaPalette) {
+    apply_palette_to_theme(floating.global::<Theme>(), palette);
 }
 
 pub struct ThemeRequest {

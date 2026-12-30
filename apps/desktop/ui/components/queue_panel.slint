@@ -1,6 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Icons } from "../icons.slint";
+import { CoverArt } from "cover_art.slint";
 import { IconButton } from "icon_button.slint";
 
 export struct QueueItem {
@@ -9,6 +10,8 @@ export struct QueueItem {
     artist: string,
     duration: string,
     is-current: bool,
+    has-cover: bool,
+    cover-image: image,
 }
 
 component QueueActionBtn inherits Rectangle {
@@ -77,20 +80,40 @@ component QueueRowView inherits Rectangle {
             }
 
             HorizontalLayout {
-                spacing: 6px;
+                spacing: 8px;
 
                 Rectangle {
-                    width: 14px;
+                    width: 36px;
+                    height: 36px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius-sm;
+                    clip: true;
                     background: Colors.transparent;
 
-                    if root.item.is-current: Image {
-                        width: 12px;
-                        height: 12px;
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        source: Icons.play;
-                        image-fit: contain;
-                        colorize: Theme.accent;
+                    CoverArt {
+                        width: 100%;
+                        height: 100%;
+                        corner-radius: Theme.radius-sm;
+                        glyph-size: 14px;
+                        has-image: root.item.has-cover;
+                        source: root.item.cover-image;
+                    }
+
+                    if root.item.is-current: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.modal-backdrop;
+
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: Icons.play;
+                            image-fit: contain;
+                            colorize: Theme.accent;
+                        }
                     }
                 }
 
@@ -168,8 +191,17 @@ export component QueuePanel inherits Rectangle {
     callback clear-queue();
     callback close-clicked();
 
+    public function scroll-to-row(row: int, instant: bool) {
+        if root.is-open && row >= 0 && row < root.items.length {
+            queue-list.ensure-row-visible(
+                row,
+                instant ? ScrollBehavior.instant : ScrollBehavior.smooth
+            );
+        }
+    }
+
     // Mantener siempre montado para evitar destruir widgets durante eventos de puntero
-    width: root.is-open ? 300px : 0px;
+    width: root.is-open ? 330px : 0px;
     visible: root.is-open;
     background: Theme.bg-sidebar;
     border-radius: Theme.radius-lg;
@@ -241,7 +273,7 @@ export component QueuePanel inherits Rectangle {
             background: Colors.transparent;
             clip: true;
 
-            ListView {
+            queue-list := ListView {
                 width: 100%;
                 height: 100%;
 

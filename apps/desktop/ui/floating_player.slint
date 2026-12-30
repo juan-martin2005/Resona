@@ -1,0 +1,806 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+
+// Botón compacto sin tooltip para el reproductor flotante.
+component FloatingIconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <length> size: 28px;
+    in property <length> icon-size: 14px;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> high-contrast: false;
+    out property <bool> hovered: touch.has-hover;
+    callback clicked();
+
+    width: root.size;
+    height: root.size;
+    border-radius: Theme.radius-pill;
+    background: touch.has-hover ? Theme.bg-surface-hover : Colors.transparent;
+
+    animate background {
+        duration: Theme.theme-transition;
+        easing: ease-in-out;
+    }
+
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        image-fit: ImageFit.contain;
+        colorize: root.danger && touch.has-hover
+            ? Theme.error-text
+            : (root.active
+                ? Theme.accent
+                : (touch.has-hover
+                    ? (root.high-contrast ? Theme.accent : Theme.text-primary)
+                    : (root.high-contrast ? Theme.text-primary : Theme.text-secondary)));
+
+        animate colorize {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Portada que conserva siempre la relación de aspecto nativa con fondo difuminado.
+component FloatingCover inherits Rectangle {
+    in property <image> source;
+    in property <bool> has-image: false;
+    in property <length> corner-radius: Theme.radius-md;
+    in property <length> glyph-size: 36px;
+
+    border-radius: root.corner-radius;
+    clip: true;
+    background: @linear-gradient(155deg, Theme.cover-placeholder-start 0%, Theme.cover-placeholder-end 100%);
+
+    if root.has-image: Image {
+        width: 100%;
+        height: 100%;
+        source: root.source;
+        image-fit: ImageFit.cover;
+    }
+
+    if root.has-image: Rectangle {
+        width: 100%;
+        height: 100%;
+        backdrop-blur: 18px;
+        background: Theme.floating-controls-bg;
+
+        animate background {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+    }
+
+    if root.has-image: Image {
+        width: 100%;
+        height: 100%;
+        source: root.source;
+        image-fit: ImageFit.contain;
+    }
+
+    if !root.has-image: Image {
+        width: root.glyph-size;
+        height: root.glyph-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: Icons.music;
+        image-fit: ImageFit.contain;
+        colorize: Theme.text-muted;
+
+        animate colorize {
+            duration: Theme.theme-transition;
+            easing: ease-in-out;
+        }
+    }
+}
+
+component FloatingProgressBar inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <length> bar-height: 6px;
+    out property <bool> hovered: bar-touch.has-hover;
+    callback seek-requested(float);
+
+    height: max(12px, root.bar-height);
+    background: Colors.transparent;
+
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 100%;
+        height: root.bar-height;
+        border-radius: Theme.radius-pill;
+        background: Theme.track-bar-bg;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            height: 100%;
+            width: parent.width * max(0.0, min(1.0, root.value));
+            border-radius: Theme.radius-pill;
+            background: Theme.accent;
+
+            animate background {
+                duration: Theme.theme-transition;
+                easing: ease-in-out;
+            }
+        }
+    }
+
+    bar-touch := TouchArea {
+        mouse-cursor: pointer;
+
+        clicked => {
+            if self.width > 0px {
+                root.seek-requested(max(0.0, min(1.0, self.mouse-x / self.width)));
+            }
+        }
+        moved => {
+            if self.pressed && self.width > 0px {
+                root.seek-requested(max(0.0, min(1.0, self.mouse-x / self.width)));
+            }
+        }
+    }
+}
+
+export component FloatingPlayerWindow inherits Window {
+    in property <string> current-title: @tr("Not playing");
+    in property <string> current-artist: @tr("Select a track");
+    in property <bool> has-cover: false;
+    in property <image> cover;
+    in property <bool> is-playing: false;
+    in property <float> progress: 0.0;
+    in property <string> elapsed-text: "0:00";
+    in property <string> duration-text: "0:00";
+    in property <bool> compact-horizontal: false;
+    in property <length> max-window-width: 384px;
+    in property <length> max-window-height: 216px;
+
+    callback toggle-play();
+    callback previous-track();
+    callback next-track();
+    callback toggle-layout();
+    callback seek-requested(float);
+    callback close-requested();
+
+    private property <bool> v-cover-hovered:
+        !root.compact-horizontal
+        && (win-hover-v-cover.has-hover
+            || v-prev.hovered
+            || v-play-touch.has-hover
+            || v-next.hovered);
+    private property <bool> v-hovered:
+        root.v-cover-hovered
+        || (!root.compact-horizontal
+            && (win-hover-v-info.has-hover
+                || win-hover-v-ctrl.has-hover
+                || v-bar.hovered));
+    private property <bool> h-hovered:
+        root.compact-horizontal
+        && (win-hover-h-cover.has-hover
+            || win-hover-h-info.has-hover
+            || win-hover-h-ctrl.has-hover
+            || h-prev.hovered
+            || h-play-touch.has-hover
+            || h-next.hovered
+            || h-bar.hovered);
+    private property <bool> window-hovered:
+        root.v-hovered || root.h-hovered || layout-btn.hovered || close-btn.hovered;
+
+    title: @tr("Resona Mini Player");
+    icon: Icons.app-icon;
+    no-frame: true;
+    always-on-top: true;
+    background: Colors.transparent;
+    resize-border-width: 8px;
+    min-width: root.compact-horizontal ? 260px : 140px;
+    min-height: root.compact-horizontal ? 104px : 172px;
+    preferred-width: root.compact-horizontal ? 320px : 140px;
+    preferred-height: root.compact-horizontal ? 124px : 216px;
+    max-width: root.max-window-width;
+    max-height: root.max-window-height;
+    forward-focus: fp-focus;
+
+    fp-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: true;
+
+        KeyBinding {
+            keys: @keys(Space);
+            activated => { root.toggle-play(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + LeftArrow);
+            activated => { root.previous-track(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + RightArrow);
+            activated => { root.next-track(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + L);
+            activated => { root.toggle-layout(); }
+        }
+        KeyBinding {
+            keys: @keys(Escape);
+            activated => { root.close-requested(); }
+        }
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            background: Colors.transparent;
+
+            // ---- Modo 1: Tarjeta vertical en 3 bloques flotantes separados ----
+            VerticalLayout {
+                visible: !root.compact-horizontal;
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                padding: 4px;
+                spacing: 5px;
+
+                // Bloque 1: Portada (conservando proporción) + controles transparentes en hover
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+                    background: @linear-gradient(155deg, Theme.cover-placeholder-start 0%, Theme.cover-placeholder-end 100%);
+
+                    animate border-color {
+                        duration: Theme.theme-transition;
+                        easing: ease-in-out;
+                    }
+
+                    FloatingCover {
+                        width: 100%;
+                        height: 100%;
+                        corner-radius: Theme.radius-md;
+                        glyph-size: 36px;
+                        has-image: root.has-cover;
+                        source: root.cover;
+                    }
+
+                    win-hover-v-cover := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    WindowMoveArea {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    // Velo translúcido no interactivo para mantener contraste al mostrar controles
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: Theme.floating-controls-bg;
+                        opacity: root.v-cover-hovered ? 0.65 : 0.0;
+
+                        animate opacity {
+                            duration: 150ms;
+                            easing: ease-in-out;
+                        }
+
+                        animate background {
+                            duration: Theme.theme-transition;
+                            easing: ease-in-out;
+                        }
+                    }
+
+                    // Controles transparentes centrados sobre la portada, visibles solo en hover
+                    HorizontalLayout {
+                        width: 100px;
+                        height: 32px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2 + 6px;
+                        alignment: center;
+                        spacing: 8px;
+                        opacity: root.v-cover-hovered ? 1.0 : 0.0;
+
+                        animate opacity {
+                            duration: 150ms;
+                            easing: ease-in-out;
+                        }
+
+                        v-prev := FloatingIconBtn {
+                            y: (parent.height - self.height) / 2;
+                            size: 26px;
+                            icon-size: 15px;
+                            high-contrast: true;
+                            icon: Icons.skip-back;
+                            clicked => { root.previous-track(); }
+                        }
+
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 32px;
+                            height: 32px;
+                            border-radius: Theme.radius-pill;
+                            background: v-play-touch.has-hover ? Theme.bg-surface-hover : Colors.transparent;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            animate background, border-color {
+                                duration: Theme.theme-transition;
+                                easing: ease-in-out;
+                            }
+
+                            Image {
+                                width: 16px;
+                                height: 16px;
+                                x: (parent.width - self.width) / 2 + (root.is-playing ? 0px : 1px);
+                                y: (parent.height - self.height) / 2;
+                                source: root.is-playing ? Icons.pause : Icons.play;
+                                image-fit: ImageFit.contain;
+                                colorize: v-play-touch.has-hover ? Theme.accent : Theme.text-primary;
+
+                                animate colorize {
+                                    duration: Theme.theme-transition;
+                                    easing: ease-in-out;
+                                }
+                            }
+
+                            v-play-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-play(); }
+                            }
+                        }
+
+                        v-next := FloatingIconBtn {
+                            y: (parent.height - self.height) / 2;
+                            size: 26px;
+                            icon-size: 15px;
+                            high-contrast: true;
+                            icon: Icons.skip-forward;
+                            clicked => { root.next-track(); }
+                        }
+                    }
+                }
+
+                // Bloque 2: Título y artista con blur
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+                    background: @linear-gradient(155deg, Theme.cover-placeholder-start 0%, Theme.cover-placeholder-end 100%);
+
+                    animate border-color {
+                        duration: Theme.theme-transition;
+                        easing: ease-in-out;
+                    }
+
+                    if root.has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.cover;
+                        image-fit: ImageFit.cover;
+                    }
+
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        backdrop-blur: 22px;
+                        background: Theme.floating-controls-bg;
+
+                        animate background {
+                            duration: Theme.theme-transition;
+                            easing: ease-in-out;
+                        }
+                    }
+
+                    win-hover-v-info := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    WindowMoveArea {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    VerticalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
+                        spacing: 1px;
+
+                        Text {
+                            text: root.current-title;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.current-artist;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            horizontal-alignment: left;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Bloque 3: Solo barra de progreso y tiempos con blur
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+                    background: @linear-gradient(155deg, Theme.cover-placeholder-start 0%, Theme.cover-placeholder-end 100%);
+
+                    animate border-color {
+                        duration: Theme.theme-transition;
+                        easing: ease-in-out;
+                    }
+
+                    if root.has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.cover;
+                        image-fit: ImageFit.cover;
+                    }
+
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        backdrop-blur: 22px;
+                        background: Theme.floating-controls-bg;
+
+                        animate background {
+                            duration: Theme.theme-transition;
+                            easing: ease-in-out;
+                        }
+                    }
+
+                    win-hover-v-ctrl := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    WindowMoveArea {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: 5px;
+
+                        Text {
+                            text: root.elapsed-text;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        v-bar := FloatingProgressBar {
+                            horizontal-stretch: 1;
+                            y: (parent.height - self.height) / 2;
+                            value: root.progress;
+                            bar-height: 5px;
+                            seek-requested(val) => { root.seek-requested(val); }
+                        }
+
+                        Text {
+                            text: root.duration-text;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // ---- Modo 2: Widget horizontal compacto ----
+            VerticalLayout {
+                visible: root.compact-horizontal;
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                padding: 4px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 8px;
+
+                    // Portada cuadrada a la izquierda
+                    Rectangle {
+                        width: max(68px, min(self.height, 136px));
+                        border-radius: Theme.radius-md;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+                        background: Colors.transparent;
+
+                        FloatingCover {
+                            width: 100%;
+                            height: 100%;
+                            corner-radius: Theme.radius-md;
+                            glyph-size: 30px;
+                            has-image: root.has-cover;
+                            source: root.cover;
+                        }
+
+                        win-hover-h-cover := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                        }
+
+                        WindowMoveArea {
+                            width: 100%;
+                            height: 100%;
+                        }
+                    }
+
+                    // Dos cápsulas con blur apiladas a la derecha
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        spacing: 6px;
+
+                        // Cápsula de título y artista
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: Theme.radius-md;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            clip: true;
+                            background: @linear-gradient(155deg, Theme.cover-placeholder-start 0%, Theme.cover-placeholder-end 100%);
+
+                            if root.has-cover: Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.cover;
+                                image-fit: ImageFit.cover;
+                            }
+
+                            Rectangle {
+                                width: 100%;
+                                height: 100%;
+                                backdrop-blur: 22px;
+                                background: Theme.floating-controls-bg;
+
+                                animate background {
+                                    duration: Theme.theme-transition;
+                                    easing: ease-in-out;
+                                }
+                            }
+
+                            win-hover-h-info := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            WindowMoveArea {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            VerticalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                alignment: center;
+                                spacing: 1px;
+
+                                Text {
+                                    text: root.current-title;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-md;
+                                    font-weight: 700;
+                                    horizontal-alignment: left;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.current-artist;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    horizontal-alignment: left;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // Cápsula inferior con tiempos y controles compactos
+                        Rectangle {
+                            height: 34px;
+                            border-radius: Theme.radius-md;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            clip: true;
+                            background: @linear-gradient(155deg, Theme.cover-placeholder-start 0%, Theme.cover-placeholder-end 100%);
+
+                            if root.has-cover: Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.cover;
+                                image-fit: ImageFit.cover;
+                            }
+
+                            Rectangle {
+                                width: 100%;
+                                height: 100%;
+                                backdrop-blur: 22px;
+                                background: Theme.floating-controls-bg;
+
+                                animate background {
+                                    duration: Theme.theme-transition;
+                                    easing: ease-in-out;
+                                }
+                            }
+
+                            win-hover-h-ctrl := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            WindowMoveArea {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: root.elapsed-text;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 8px;
+
+                                    h-prev := FloatingIconBtn {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 26px;
+                                        icon-size: 14px;
+                                        icon: Icons.skip-back;
+                                        clicked => { root.previous-track(); }
+                                    }
+
+                                    Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: Theme.radius-pill;
+                                        background: h-play-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                                        animate background {
+                                            duration: Theme.theme-transition;
+                                            easing: ease-in-out;
+                                        }
+
+                                        Image {
+                                            width: 13px;
+                                            height: 13px;
+                                            x: (parent.width - self.width) / 2 + (root.is-playing ? 0px : 1px);
+                                            y: (parent.height - self.height) / 2;
+                                            source: root.is-playing ? Icons.pause : Icons.play;
+                                            image-fit: contain;
+                                            colorize: Theme.on-accent;
+
+                                            animate colorize {
+                                                duration: Theme.theme-transition;
+                                                easing: ease-in-out;
+                                            }
+                                        }
+
+                                        h-play-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-play(); }
+                                        }
+                                    }
+
+                                    h-next := FloatingIconBtn {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 26px;
+                                        icon-size: 14px;
+                                        icon: Icons.skip-forward;
+                                        clicked => { root.next-track(); }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.duration-text;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Barra de progreso inferior de ancho completo
+                h-bar := FloatingProgressBar {
+                    width: 100%;
+                    value: root.progress;
+                    bar-height: 6px;
+                    seek-requested(val) => { root.seek-requested(val); }
+                }
+            }
+
+            // Botonera superior derecha (cambiar diseño + volver a ventana normal), visible solo al pasar el mouse por la ventana
+            Rectangle {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                width: 52px;
+                height: 24px;
+                border-radius: Theme.radius-pill;
+                backdrop-blur: 14px;
+                background: Theme.floating-controls-bg;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                opacity: root.window-hovered ? 1.0 : 0.0;
+
+                animate opacity {
+                    duration: 150ms;
+                    easing: ease-in-out;
+                }
+
+                animate background, border-color {
+                    duration: Theme.theme-transition;
+                    easing: ease-in-out;
+                }
+
+                HorizontalLayout {
+                    padding-left: 3px;
+                    padding-right: 3px;
+                    spacing: 2px;
+                    alignment: center;
+
+                    layout-btn := FloatingIconBtn {
+                        y: (parent.height - self.height) / 2;
+                        size: 20px;
+                        icon-size: 12px;
+                        icon: root.compact-horizontal ? Icons.rectangle-vertical : Icons.rectangle-horizontal;
+                        clicked => { root.toggle-layout(); }
+                    }
+
+                    close-btn := FloatingIconBtn {
+                        y: (parent.height - self.height) / 2;
+                        size: 20px;
+                        icon-size: 12px;
+                        icon: Icons.external-link;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+            }
+        }
+    }
+}

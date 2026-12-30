@@ -90,8 +90,8 @@ pub fn section_metadata(section_id: &str, lang: EffectiveLang) -> (&'static str,
             "Settings",
             "Appearance, language, dynamic theme, and folders",
         ),
-        (_, EffectiveLang::Es) => ("Canciones", "Ordenable y con búsqueda instantánea FTS5"),
-        (_, EffectiveLang::En) => ("Songs", "Sortable list with instant FTS5 search"),
+        (_, EffectiveLang::Es) => ("Canciones", "Explora tus canciones agregadas"),
+        (_, EffectiveLang::En) => ("Songs", "Browse your addedd songs"),
     }
 }
 
@@ -158,20 +158,6 @@ pub fn untitled_file(lang: EffectiveLang) -> &'static str {
     }
 }
 
-pub fn local_file_artist(lang: EffectiveLang) -> &'static str {
-    match lang {
-        EffectiveLang::Es => "Archivo local",
-        EffectiveLang::En => "Local file",
-    }
-}
-
-pub fn current_session_album(lang: EffectiveLang) -> &'static str {
-    match lang {
-        EffectiveLang::Es => "Sesión actual",
-        EffectiveLang::En => "Current session",
-    }
-}
-
 pub fn favorites_playlist_name(lang: EffectiveLang) -> &'static str {
     match lang {
         EffectiveLang::Es => "Mis favoritos",
@@ -219,8 +205,8 @@ pub fn artist_subtitle(album_count: u32, track_count: u32, lang: EffectiveLang) 
 
 pub fn scan_already_running(lang: EffectiveLang) -> &'static str {
     match lang {
-        EffectiveLang::Es => "Ya hay un escaneo en curso; espera a que termine",
-        EffectiveLang::En => "A scan is already running; please wait for it to finish",
+        EffectiveLang::Es => "Carpeta añadida a la cola de escaneo...",
+        EffectiveLang::En => "Folder added to the scan queue...",
     }
 }
 
@@ -471,6 +457,119 @@ pub fn map_audio_error(raw: &str, lang: EffectiveLang) -> String {
     match lang {
         EffectiveLang::Es => raw.to_owned(),
         EffectiveLang::En => format!("Playback error: {raw}"),
+    }
+}
+
+pub fn audio_engine_restarted(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => "El motor de audio se detuvo inesperadamente y se ha reiniciado.",
+        EffectiveLang::En => "The audio engine stopped unexpectedly and has been restarted.",
+    }
+}
+
+pub fn audio_engine_restart_failed(detail: &dyn std::fmt::Display, lang: EffectiveLang) -> String {
+    match lang {
+        EffectiveLang::Es => format!("El motor de audio falló y no pudo reiniciarse: {detail}"),
+        EffectiveLang::En => {
+            format!("The audio engine failed and could not be restarted: {detail}")
+        }
+    }
+}
+
+pub fn db_recovered_notice(backup_path: &std::path::Path, lang: EffectiveLang) -> String {
+    let name = backup_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| backup_path.display().to_string());
+    match lang {
+        EffectiveLang::Es => {
+            format!(
+                "La base de datos estaba dañada y se creó una nueva. Copia conservada como: {name}"
+            )
+        }
+        EffectiveLang::En => {
+            format!("The database was damaged and a fresh one was created. Backup saved as: {name}")
+        }
+    }
+}
+
+pub fn fatal_startup_error_title(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => "Error al iniciar Resona",
+        EffectiveLang::En => "Resona Startup Error",
+    }
+}
+
+pub fn fatal_startup_error_body(
+    detail: &dyn std::fmt::Display,
+    log_path: Option<&std::path::Path>,
+    lang: EffectiveLang,
+) -> String {
+    match (lang, log_path) {
+        (EffectiveLang::Es, Some(path)) => {
+            format!(
+                "No se pudo iniciar Resona:\n\n{detail}\n\nNo se modificó la base de datos.\nRegistro: {}",
+                path.display()
+            )
+        }
+        (EffectiveLang::En, Some(path)) => {
+            format!(
+                "Resona could not start:\n\n{detail}\n\nThe database was not modified.\nLog file: {}",
+                path.display()
+            )
+        }
+        (EffectiveLang::Es, None) => {
+            format!("No se pudo iniciar Resona:\n\n{detail}\n\nNo se modificó la base de datos.")
+        }
+        (EffectiveLang::En, None) => {
+            format!("Resona could not start:\n\n{detail}\n\nThe database was not modified.")
+        }
+    }
+}
+
+pub fn already_running_title(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => "Resona ya está en ejecución",
+        EffectiveLang::En => "Resona Is Already Running",
+    }
+}
+
+pub fn already_running_body(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => {
+            "Ya hay otra ventana de Resona abierta. Cierra la instancia actual antes de abrir una nueva."
+        }
+        EffectiveLang::En => {
+            "Another instance of Resona is already open. Please close it before starting a new one."
+        }
+    }
+}
+
+pub fn taskbar_previous(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => "Anterior",
+        EffectiveLang::En => "Previous",
+    }
+}
+
+pub fn taskbar_play(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => "Reproducir",
+        EffectiveLang::En => "Play",
+    }
+}
+
+pub fn taskbar_pause(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => "Pausar",
+        EffectiveLang::En => "Pause",
+    }
+}
+
+pub fn taskbar_next(lang: EffectiveLang) -> &'static str {
+    match lang {
+        EffectiveLang::Es => "Siguiente",
+        EffectiveLang::En => "Next",
     }
 }
 

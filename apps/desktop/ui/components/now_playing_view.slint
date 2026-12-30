@@ -19,8 +19,6 @@ export component NowPlayingView inherits Rectangle {
     in property <string> elapsed-text: "0:00";
     in property <string> duration-text: "0:00";
 
-    callback close-clicked();
-    callback toggle-queue();
     callback toggle-favorite();
     callback toggle-play();
     callback previous-track();
@@ -48,47 +46,7 @@ export component NowPlayingView inherits Rectangle {
 
         // Cabecera superior
         HorizontalLayout {
-            height: 36px;
-            spacing: Theme.space-md;
-
-            Rectangle {
-                height: 32px;
-                border-radius: Theme.radius-pill;
-                background: back-touch.has-hover ? Theme.bg-surface-hover : Theme.accent-soft;
-
-                animate background {
-                    duration: Theme.theme-transition;
-                    easing: ease-in-out;
-                }
-
-                HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 14px;
-                    spacing: 6px;
-
-                    Image {
-                        width: 14px;
-                        height: 14px;
-                        y: (parent.height - self.height) / 2;
-                        source: Icons.x;
-                        image-fit: contain;
-                        colorize: Theme.text-primary;
-                    }
-
-                    Text {
-                        text: @tr("Back (Esc)");
-                        color: Theme.text-primary;
-                        font-size: Theme.font-sm;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                    }
-                }
-
-                back-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.close-clicked(); }
-                }
-            }
+            height: 32px;
 
             Text {
                 horizontal-stretch: 1;
@@ -98,14 +56,6 @@ export component NowPlayingView inherits Rectangle {
                 font-weight: 700;
                 horizontal-alignment: center;
                 vertical-alignment: center;
-            }
-
-            IconButton {
-                icon: Icons.list-music;
-                icon-size: 18px;
-                tooltip: @tr("Queue (Ctrl+Q)");
-                tooltip-left: true;
-                clicked => { root.toggle-queue(); }
             }
         }
 
