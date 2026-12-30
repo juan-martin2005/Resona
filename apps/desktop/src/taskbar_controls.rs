@@ -1,7 +1,10 @@
+#[cfg(any(target_os = "windows", test))]
 use resona_core::Track;
 
+#[cfg(any(target_os = "windows", test))]
 use crate::i18n::{self, EffectiveLang};
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskbarGlyph {
     Previous,
@@ -11,6 +14,7 @@ enum TaskbarGlyph {
 }
 
 /// Codifica un texto en UTF-16 terminado en `\0` dentro del búfer fijo de `THUMBBUTTON.szTip`.
+#[cfg(any(target_os = "windows", test))]
 fn encode_tooltip_utf16(text: &str) -> [u16; 260] {
     let mut buf = [0u16; 260];
     let mut len = 0usize;
@@ -26,6 +30,7 @@ fn encode_tooltip_utf16(text: &str) -> [u16; 260] {
     buf
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn format_thumbnail_tooltip(track: Option<&Track>, lang: EffectiveLang) -> String {
     match track {
         Some(t) => format!("{} — {}", t.title, i18n::display_track_artist(t, lang)),
@@ -33,6 +38,7 @@ fn format_thumbnail_tooltip(track: Option<&Track>, lang: EffectiveLang) -> Strin
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn point_in_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
     let sign = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
         (p1.0 - p3.0) * (p2.1 - p3.1) - (p2.0 - p3.0) * (p1.1 - p3.1)
@@ -45,6 +51,7 @@ fn point_in_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32))
     !(has_neg && has_pos)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn glyph_covers(glyph: TaskbarGlyph, u: f32, v: f32) -> bool {
     match glyph {
         TaskbarGlyph::Play => point_in_triangle((u, v), (0.28, 0.16), (0.28, 0.84), (0.80, 0.50)),
@@ -67,6 +74,7 @@ fn glyph_covers(glyph: TaskbarGlyph, u: f32, v: f32) -> bool {
 }
 
 /// Rasteriza un ícono blanco con antialiasing 4×4 en formato RGBA8 (`size × size`).
+#[cfg(any(target_os = "windows", test))]
 fn render_icon_rgba(glyph: TaskbarGlyph, size: usize) -> Vec<u8> {
     let mut out = vec![0u8; size * size * 4];
     if size == 0 {

@@ -545,6 +545,7 @@ pub fn already_running_body(lang: EffectiveLang) -> &'static str {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn taskbar_previous(lang: EffectiveLang) -> &'static str {
     match lang {
         EffectiveLang::Es => "Anterior",
@@ -552,6 +553,7 @@ pub fn taskbar_previous(lang: EffectiveLang) -> &'static str {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn taskbar_play(lang: EffectiveLang) -> &'static str {
     match lang {
         EffectiveLang::Es => "Reproducir",
@@ -559,6 +561,7 @@ pub fn taskbar_play(lang: EffectiveLang) -> &'static str {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn taskbar_pause(lang: EffectiveLang) -> &'static str {
     match lang {
         EffectiveLang::Es => "Pausar",
@@ -566,6 +569,7 @@ pub fn taskbar_pause(lang: EffectiveLang) -> &'static str {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn taskbar_next(lang: EffectiveLang) -> &'static str {
     match lang {
         EffectiveLang::Es => "Siguiente",
