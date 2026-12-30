@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::Track;
@@ -136,6 +138,24 @@ impl PlaybackQueue {
             self.play_order = (0..len).collect();
             self.cursor = valid_start;
         }
+    }
+
+    /// Reemplaza la cola y comienza reproducción respetando el modo `shuffle`.
+    ///
+    /// - Con `shuffle` activo, mezcla todas las pistas y empieza por una pista aleatoria
+    ///   (cuando hay más de una pista, evita empezar por la primera de la lista).
+    /// - Con `shuffle` desactivado, comienza por la primera pista (`0`).
+    pub fn start_from_list(&mut self, tracks: Vec<Track>) -> Option<&Track> {
+        self.set_tracks(tracks, None);
+        if self.play_order.is_empty() {
+            return None;
+        }
+        if self.shuffle && self.play_order.len() > 1 && self.play_order[0] == 0 {
+            let swap_idx = 1 + self.rng.next_usize(self.play_order.len() - 1);
+            self.play_order.swap(0, swap_idx);
+        }
+        self.cursor = Some(0);
+        self.current()
     }
 
     pub fn len(&self) -> usize {
@@ -326,6 +346,44 @@ impl PlaybackQueue {
                 self.play_order.insert(insert_at, orig_idx);
             }
         }
+    }
+
+    /// Incorpora pistas nuevas a la cola activa sin duplicar por `Track::id`.
+    ///
+    /// - Si `shuffle` está activo, inserta cada pista nueva en una posición aleatoria
+    ///   estrictamente después de `cursor` (o en toda la cola si `cursor` es `None`),
+    ///   preservando la pista actual y el historial ya reproducido.
+    /// - Si `shuffle` está desactivado, las añade al final de la cola manteniendo `cursor`.
+    pub fn insert_new_tracks(&mut self, tracks: Vec<Track>) -> usize {
+        let mut existing_ids: HashSet<i64> = self
+            .play_order
+            .iter()
+            .filter_map(|&idx| self.original.get(idx).map(|t| t.id))
+            .collect();
+
+        let mut inserted = 0usize;
+        for track in tracks {
+            if !existing_ids.insert(track.id) {
+                continue;
+            }
+            let orig_idx = self.original.len();
+            self.original.push(track);
+
+            if self.shuffle {
+                let start = match self.cursor {
+                    Some(pos) => (pos + 1).min(self.play_order.len()),
+                    None => 0,
+                };
+                let span = self.play_order.len() - start + 1;
+                let insert_at = start + self.rng.next_usize(span);
+                self.play_order.insert(insert_at, orig_idx);
+            } else {
+                self.play_order.push(orig_idx);
+            }
+            inserted += 1;
+        }
+
+        inserted
     }
 
     /// Salta directamente a una posición dentro de la cola.
@@ -574,5 +632,169 @@ mod tests {
         assert_eq!(queue.jump_to(2).map(|t| t.id), Some(3));
         assert_eq!(queue.jump_to(10), None);
         assert_eq!(current_id(&queue), Some(3));
+    }
+
+    #[test]
+    fn insert_new_tracks_in_shuffle_places_only_after_cursor_and_interleaves() {
+        let mut queue = PlaybackQueue::with_seed(1);
+        queue.set_shuffle(true);
+        queue.set_tracks(sample_tracks(10), Some(0));
+        assert_eq!(
+            queue.jump_to(3).map(|t| t.id),
+            queue.current().map(|t| t.id)
+        );
+
+        let prefix_before: Vec<i64> = queue.ordered_tracks()[..=3].iter().map(|t| t.id).collect();
+        let remaining_before: HashSet<i64> =
+            queue.ordered_tracks()[4..].iter().map(|t| t.id).collect();
+
+        let new_tracks: Vec<Track> = (101..=105)
+            .map(|id| Track {
+                id,
+                path: PathBuf::from(format!("new_{id}.flac")),
+                title: format!("Nueva {id}"),
+                artist: Some("Nuevo Artista".to_owned()),
+                album: Some("Nuevo Álbum".to_owned()),
+                album_artist: None,
+                track_number: Some(id as u32),
+                duration_ms: 150_000,
+                artwork_hash: None,
+            })
+            .collect();
+
+        let inserted = queue.insert_new_tracks(new_tracks.clone());
+        assert_eq!(inserted, 5);
+        assert_eq!(queue.current_position(), Some(3));
+        assert_eq!(queue.len(), 15);
+
+        let ordered_after: Vec<i64> = queue.ordered_tracks().iter().map(|t| t.id).collect();
+        assert_eq!(&ordered_after[..=3], prefix_before.as_slice());
+
+        let remaining_after: HashSet<i64> = ordered_after[4..].iter().copied().collect();
+        for old_id in remaining_before {
+            assert!(remaining_after.contains(&old_id));
+        }
+        for new_id in 101..=105 {
+            assert!(remaining_after.contains(&new_id));
+        }
+
+        // No deben quedar todas pegadas al final: al menos una nueva va antes del último bloque contiguo.
+        let tail_ids: HashSet<i64> = ordered_after[10..].iter().copied().collect();
+        let all_at_end = (101..=105).all(|id| tail_ids.contains(&id));
+        assert!(
+            !all_at_end,
+            "las pistas nuevas deben intercalarse aleatoriamente entre las pendientes: {:?}",
+            &ordered_after[4..]
+        );
+
+        // Reinsertar las mismas pistas no debe duplicarlas.
+        assert_eq!(queue.insert_new_tracks(new_tracks), 0);
+        assert_eq!(queue.len(), 15);
+    }
+
+    #[test]
+    fn insert_new_tracks_at_end_of_queue_in_shuffle_plays_next() {
+        let mut queue = PlaybackQueue::with_seed(99);
+        queue.set_shuffle(true);
+        queue.set_tracks(sample_tracks(3), Some(0));
+        assert!(queue.jump_to(2).is_some());
+        let last_before = current_id(&queue);
+
+        let new_tracks: Vec<Track> = (201..=203)
+            .map(|id| Track {
+                id,
+                path: PathBuf::from(format!("end_{id}.flac")),
+                title: format!("Final {id}"),
+                artist: None,
+                album: None,
+                album_artist: None,
+                track_number: None,
+                duration_ms: 120_000,
+                artwork_hash: None,
+            })
+            .collect();
+
+        assert_eq!(queue.insert_new_tracks(new_tracks), 3);
+        assert_eq!(queue.current_position(), Some(2));
+        assert_eq!(current_id(&queue), last_before);
+
+        let mut upcoming = HashSet::new();
+        while let Some(track) = queue.on_track_ended() {
+            upcoming.insert(track.id);
+        }
+        assert_eq!(upcoming, HashSet::from([201, 202, 203]));
+    }
+
+    #[test]
+    fn insert_new_tracks_without_shuffle_appends_and_later_shuffle_includes_them() {
+        let mut queue = PlaybackQueue::with_seed(77);
+        queue.set_tracks(sample_tracks(4), Some(2)); // cursor en id 3
+        let new_tracks: Vec<Track> = (301..=303)
+            .map(|id| Track {
+                id,
+                path: PathBuf::from(format!("seq_{id}.flac")),
+                title: format!("Seq {id}"),
+                artist: None,
+                album: None,
+                album_artist: None,
+                track_number: None,
+                duration_ms: 100_000,
+                artwork_hash: None,
+            })
+            .collect();
+
+        assert_eq!(queue.insert_new_tracks(new_tracks), 3);
+        let ordered: Vec<i64> = queue.ordered_tracks().iter().map(|t| t.id).collect();
+        assert_eq!(ordered, vec![1, 2, 3, 4, 301, 302, 303]);
+        assert_eq!(queue.current_position(), Some(2));
+
+        queue.set_shuffle(true);
+        assert_eq!(queue.current_position(), Some(0));
+        assert_eq!(current_id(&queue), Some(3));
+        let remaining: HashSet<i64> = queue.ordered_tracks()[1..].iter().map(|t| t.id).collect();
+        for id in [301, 302, 303] {
+            assert!(remaining.contains(&id));
+        }
+    }
+
+    #[test]
+    fn start_from_list_respects_shuffle_and_avoids_first_track() {
+        for seed in 0..25 {
+            let mut queue = PlaybackQueue::with_seed(seed);
+            queue.set_shuffle(true);
+            let first_id = queue
+                .start_from_list(sample_tracks(5))
+                .expect("should select a track")
+                .id;
+            assert!(queue.shuffle(), "shuffle must remain enabled");
+            assert_eq!(queue.current_position(), Some(0));
+            assert_ne!(
+                first_id, 1,
+                "seed {seed} started on the first track while shuffle was enabled"
+            );
+            let ordered_ids: HashSet<i64> = queue.ordered_tracks().iter().map(|t| t.id).collect();
+            assert_eq!(ordered_ids, HashSet::from([1, 2, 3, 4, 5]));
+        }
+
+        // Con una sola pista debe reproducirla sin fallar.
+        let mut single = PlaybackQueue::with_seed(1);
+        single.set_shuffle(true);
+        assert_eq!(
+            single.start_from_list(sample_tracks(1)).map(|t| t.id),
+            Some(1)
+        );
+        assert!(single.shuffle());
+
+        // Con aleatorio desactivado debe comenzar por la primera pista.
+        let mut seq = PlaybackQueue::with_seed(1);
+        seq.set_shuffle(false);
+        assert_eq!(seq.start_from_list(sample_tracks(5)).map(|t| t.id), Some(1));
+        assert_eq!(
+            seq.ordered_tracks()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
     }
 }
