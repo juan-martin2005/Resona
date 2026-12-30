@@ -8,6 +8,8 @@ description.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
+ogg.workspace = true
+opus.workspace = true
 resona-core.workspace = true
 rodio.workspace = true
 thiserror.workspace = true

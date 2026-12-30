@@ -150,6 +150,7 @@ pub enum PlaybackState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayerCommand {
     LoadAndPlay(PathBuf),
+    LoadAndPlayAt { path: PathBuf, position: Duration },
     Play,
     Pause,
     Stop,

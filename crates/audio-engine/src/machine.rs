@@ -68,23 +68,35 @@ impl<B: AudioBackend> PlaybackMachine<B> {
         }
     }
 
-    fn load_track(&mut self, path: PathBuf, now: Instant, events: &mut Vec<PlayerEvent>) {
-        match self.backend.load_and_play(&path, self.volume) {
-            Ok(duration_ms) => {
-                debug!(path = %path.display(), duration_ms, "Pista cargada y reproduciendo");
+    fn load_track_at(
+        &mut self,
+        path: PathBuf,
+        start_position: Duration,
+        now: Instant,
+        events: &mut Vec<PlayerEvent>,
+    ) {
+        match self
+            .backend
+            .load_and_play_at(&path, self.volume, start_position)
+        {
+            Ok((duration_ms, start_ms)) => {
+                debug!(path = %path.display(), duration_ms, start_ms, "Pista cargada y reproduciendo");
                 self.current_path = Some(path.clone());
                 self.duration_ms = duration_ms;
                 self.last_progress_emit = now;
                 events.push(PlayerEvent::TrackLoaded { path, duration_ms });
                 events.push(PlayerEvent::Progress {
-                    position_ms: 0,
+                    position_ms: start_ms,
                     duration_ms,
                 });
                 self.set_state(PlaybackState::Playing, events);
             }
             Err(err) => {
                 error!(path = %path.display(), error = %err, "Error cargando pista");
+                self.backend.stop();
+                self.duration_ms = 0;
                 events.push(PlayerEvent::Error(err.to_string()));
+                self.set_state(PlaybackState::Stopped, events);
             }
         }
     }
@@ -99,7 +111,10 @@ impl<B: AudioBackend> PlaybackMachine<B> {
 
         match command {
             PlayerCommand::LoadAndPlay(path) => {
-                self.load_track(path, now, &mut events);
+                self.load_track_at(path, Duration::ZERO, now, &mut events);
+            }
+            PlayerCommand::LoadAndPlayAt { path, position } => {
+                self.load_track_at(path, position, now, &mut events);
             }
             PlayerCommand::Play => match self.state {
                 PlaybackState::Paused => {
@@ -109,7 +124,7 @@ impl<B: AudioBackend> PlaybackMachine<B> {
                 }
                 PlaybackState::Stopped => {
                     if let Some(path) = self.current_path.clone() {
-                        self.load_track(path, now, &mut events);
+                        self.load_track_at(path, Duration::ZERO, now, &mut events);
                     }
                 }
                 PlaybackState::Playing => {}
@@ -176,6 +191,25 @@ impl<B: AudioBackend> PlaybackMachine<B> {
     pub(crate) fn poll_tick(&mut self, now: Instant) -> Vec<PlayerEvent> {
         let mut events = Vec::new();
         if self.state != PlaybackState::Playing {
+            return events;
+        }
+
+        if self.backend.is_output_lost() {
+            error!("Se perdió el dispositivo de salida de audio; liberando stream");
+            self.backend.shutdown();
+            events.push(PlayerEvent::Error(
+                "Se perdió la salida de audio; vuelve a reproducir cuando el dispositivo esté disponible"
+                    .into(),
+            ));
+            self.set_state(PlaybackState::Stopped, &mut events);
+            return events;
+        }
+
+        if let Some(err_msg) = self.backend.take_runtime_error() {
+            error!(error = %err_msg, "Fallo en tiempo de reproducción del decodificador");
+            self.backend.stop();
+            events.push(PlayerEvent::Error(err_msg));
+            self.set_state(PlaybackState::Stopped, &mut events);
             return events;
         }
 
