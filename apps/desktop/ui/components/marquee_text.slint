@@ -1,0 +1,83 @@
+// Desplazamiento horizontal continuo para títulos largos sin interceptar clics ni arrastre.
+export component MarqueeText inherits Rectangle {
+    in property <string> text: "";
+    in property <color> text-color;
+    in property <length> font-size: 13px;
+    in property <int> font-weight: 600;
+    in property <bool> active: true;
+    in property <length> gap: 40px;
+
+    private property <length> text-width: measure.preferred-width;
+    private property <bool> overflows: root.width > 0px && root.text-width > root.width + 2px;
+    private property <length> loop-span: root.text-width + root.gap;
+    private property <length> scroll-offset: 0px;
+    private property <int> pause-ticks: 45;
+
+    height: measure.preferred-height;
+    clip: true;
+    background: Colors.transparent;
+
+    changed text => {
+        root.scroll-offset = 0px;
+        root.pause-ticks = 45;
+    }
+
+    changed overflows => {
+        root.scroll-offset = 0px;
+        root.pause-ticks = 45;
+    }
+
+    changed active => {
+        root.scroll-offset = 0px;
+        root.pause-ticks = 45;
+    }
+
+    // Medición invisible del ancho real del texto sin truncar.
+    measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+    }
+
+    Text {
+        x: root.overflows ? -root.scroll-offset : 0px;
+        y: (parent.height - self.height) / 2;
+        width: root.overflows ? root.text-width : parent.width;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: root.overflows ? clip : elide;
+    }
+
+    if root.overflows: Text {
+        x: root.loop-span - root.scroll-offset;
+        y: (parent.height - self.height) / 2;
+        width: root.text-width;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+    }
+
+    Timer {
+        interval: 33ms;
+        running: root.active && root.overflows;
+        triggered => {
+            if root.pause-ticks > 0 {
+                root.pause-ticks -= 1;
+            } else {
+                root.scroll-offset += 1.1px;
+                if root.scroll-offset >= root.loop-span {
+                    root.scroll-offset = 0px;
+                    root.pause-ticks = 45;
+                }
+            }
+        }
+    }
+}

@@ -2,6 +2,7 @@ import { Theme } from "../theme.slint";
 import { Icons } from "../icons.slint";
 import { CoverArt } from "cover_art.slint";
 import { IconButton, Tooltip } from "icon_button.slint";
+import { MarqueeText } from "marquee_text.slint";
 
 component InteractiveBar inherits Rectangle {
     in property <float> value: 0.0;
@@ -253,13 +254,13 @@ export component PlayerBar inherits Rectangle {
                         alignment: center;
                         spacing: 3px;
 
-                        Text {
+                        MarqueeText {
+                            width: 100%;
                             text: root.current-title;
-                            color: Theme.text-primary;
+                            text-color: Theme.text-primary;
                             font-size: Theme.font-md;
                             font-weight: 600;
-                            horizontal-alignment: left;
-                            overflow: elide;
+                            active: !root.floating-player-open;
                         }
 
                         Text {

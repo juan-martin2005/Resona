@@ -59,16 +59,36 @@ const SEARCH_DEBOUNCE_MS: u64 = 150;
 const STATUS_TOAST_DURATION_MS: u64 = 5_000;
 const STATUS_TOAST_FADE_MS: u64 = 340;
 const FAVORITES_PLAYLIST_ID: i64 = 0;
-const FLOATING_V_MIN_WIDTH: f32 = 140.0;
-const FLOATING_V_MIN_HEIGHT: f32 = 172.0;
-const FLOATING_V_PREF_HEIGHT: f32 = 240.0;
+const APP_XDG_ID: &str = "resona";
+const FLOATING_V_MIN_WIDTH: f32 = 180.0;
+const FLOATING_V_MIN_HEIGHT: f32 = 200.0;
+const FLOATING_V_PREF_MIN_WIDTH: f32 = 188.0;
+const FLOATING_V_PREF_MAX_WIDTH: f32 = 224.0;
+const FLOATING_V_PREF_MIN_HEIGHT: f32 = 204.0;
+const FLOATING_V_PREF_MAX_HEIGHT: f32 = 296.0;
+const FLOATING_V_BASE_MIN_HEIGHT: f32 = 240.0;
+const FLOATING_V_BASE_MAX_HEIGHT: f32 = 276.0;
+const FLOATING_V_BASE_HEIGHT_RATIO: f32 = 0.20;
+const FLOATING_V_MAX_WIDTH_RATIO: f32 = 0.30;
+const FLOATING_V_MAX_HEIGHT_RATIO: f32 = 0.35;
+const FLOATING_V_MAX_WIDTH_CAP: f32 = 320.0;
+const FLOATING_V_MAX_HEIGHT_CAP: f32 = 380.0;
 const FLOATING_V_NON_COVER_HEIGHT: f32 = 84.0;
 const FLOATING_V_OUTER_PADDING_H: f32 = 8.0;
-const FLOATING_H_MIN_WIDTH: f32 = 260.0;
-const FLOATING_H_MIN_HEIGHT: f32 = 104.0;
-const FLOATING_H_PREF_WIDTH: f32 = 320.0;
-const FLOATING_H_PREF_HEIGHT: f32 = 124.0;
-const FLOATING_MAX_SCREEN_RATIO: f32 = 0.20;
+const FLOATING_H_MIN_WIDTH: f32 = 300.0;
+const FLOATING_H_MIN_HEIGHT: f32 = 114.0;
+const FLOATING_H_PREF_MIN_WIDTH: f32 = 310.0;
+const FLOATING_H_PREF_MAX_WIDTH: f32 = 360.0;
+const FLOATING_H_PREF_WIDTH_RATIO: f32 = 0.15;
+const FLOATING_H_PREF_MIN_HEIGHT: f32 = 116.0;
+const FLOATING_H_PREF_MAX_HEIGHT: f32 = 128.0;
+const FLOATING_H_PREF_HEIGHT_RATIO: f32 = 0.10;
+const FLOATING_H_MAX_WIDTH_RATIO: f32 = 0.35;
+const FLOATING_H_MAX_HEIGHT_RATIO: f32 = 0.20;
+const FLOATING_H_MAX_WIDTH_CAP: f32 = 460.0;
+const FLOATING_H_MAX_HEIGHT_CAP: f32 = 180.0;
+const FLOATING_COVER_MIN_ASPECT: f32 = 0.75;
+const FLOATING_COVER_MAX_ASPECT: f32 = 1.50;
 
 fn floating_min_size(compact_horizontal: bool) -> (f32, f32) {
     if compact_horizontal {
@@ -78,9 +98,39 @@ fn floating_min_size(compact_horizontal: bool) -> (f32, f32) {
     }
 }
 
+fn sanitize_scale_factor(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
+fn normalize_cover_aspect(aspect: f32) -> f32 {
+    if aspect.is_finite() && aspect > 0.0 {
+        aspect.clamp(FLOATING_COVER_MIN_ASPECT, FLOATING_COVER_MAX_ASPECT)
+    } else {
+        1.0
+    }
+}
+
+fn cover_aspect_from_image(has_cover: bool, cover: &Image) -> f32 {
+    if !has_cover {
+        return 1.0;
+    }
+    let size = cover.size();
+    if size.width == 0 || size.height == 0 {
+        return 1.0;
+    }
+    normalize_cover_aspect(size.width as f32 / size.height as f32)
+}
+
 fn close_floating_and_unhide_main(ui: &AppWindow, state: &mut AppState, hide_floating: bool) {
     state.floating_player_open = false;
     ui.set_floating_player_open(false);
+    if let Some(floating) = &state.floating_player {
+        floating.set_marquee_active(false);
+    }
     // Mostrar primero la ventana principal para conservar el keepalive del event loop de Slint.
     if let Err(err) = ui.show() {
         warn!(%err, "No se pudo restaurar la ventana principal");
@@ -97,42 +147,182 @@ fn compute_floating_max_logical_size(
     scale_factor: f32,
     compact_horizontal: bool,
 ) -> (f32, f32) {
-    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
+    let sf = sanitize_scale_factor(scale_factor);
+    let logical_w = phys_screen_width as f32 / sf;
+    let logical_h = phys_screen_height as f32 / sf;
     let (min_w, min_h) = floating_min_size(compact_horizontal);
-    let max_w = ((phys_screen_width as f32 / sf) * FLOATING_MAX_SCREEN_RATIO)
-        .round()
-        .max(min_w);
-    let max_h = ((phys_screen_height as f32 / sf) * FLOATING_MAX_SCREEN_RATIO)
-        .round()
-        .max(min_h);
-    (max_w, max_h)
+    let (max_w, max_h) = if compact_horizontal {
+        (
+            (logical_w * FLOATING_H_MAX_WIDTH_RATIO)
+                .round()
+                .min(FLOATING_H_MAX_WIDTH_CAP),
+            (logical_h * FLOATING_H_MAX_HEIGHT_RATIO)
+                .round()
+                .min(FLOATING_H_MAX_HEIGHT_CAP),
+        )
+    } else {
+        (
+            (logical_w * FLOATING_V_MAX_WIDTH_RATIO)
+                .round()
+                .min(FLOATING_V_MAX_WIDTH_CAP),
+            (logical_h * FLOATING_V_MAX_HEIGHT_RATIO)
+                .round()
+                .min(FLOATING_V_MAX_HEIGHT_CAP),
+        )
+    };
+    (max_w.max(min_w), max_h.max(min_h))
 }
 
 fn compute_floating_target_logical_size(
-    max_w: f32,
-    max_h: f32,
+    phys_screen_width: u32,
+    phys_screen_height: u32,
+    scale_factor: f32,
     compact_horizontal: bool,
+    cover_aspect: f32,
 ) -> (f32, f32) {
+    let sf = sanitize_scale_factor(scale_factor);
+    let logical_w = phys_screen_width as f32 / sf;
+    let logical_h = phys_screen_height as f32 / sf;
     let (min_w, min_h) = floating_min_size(compact_horizontal);
+    let (max_w, max_h) = compute_floating_max_logical_size(
+        phys_screen_width,
+        phys_screen_height,
+        sf,
+        compact_horizontal,
+    );
+
     if compact_horizontal {
-        (
-            FLOATING_H_PREF_WIDTH.clamp(min_w, max_w),
-            FLOATING_H_PREF_HEIGHT.clamp(min_h, max_h),
-        )
+        let target_w = (logical_w * FLOATING_H_PREF_WIDTH_RATIO)
+            .round()
+            .clamp(FLOATING_H_PREF_MIN_WIDTH, FLOATING_H_PREF_MAX_WIDTH)
+            .clamp(min_w, max_w);
+        let target_h = (logical_h * FLOATING_H_PREF_HEIGHT_RATIO)
+            .round()
+            .clamp(FLOATING_H_PREF_MIN_HEIGHT, FLOATING_H_PREF_MAX_HEIGHT)
+            .clamp(min_h, max_h);
+        (target_w, target_h)
     } else {
-        let target_h = FLOATING_V_PREF_HEIGHT.clamp(min_h, max_h);
-        let ideal_cover_side = (target_h - FLOATING_V_NON_COVER_HEIGHT).max(0.0);
-        let target_w = (ideal_cover_side + FLOATING_V_OUTER_PADDING_H).clamp(min_w, max_w);
+        let aspect = normalize_cover_aspect(cover_aspect);
+        let base_h = (logical_h * FLOATING_V_BASE_HEIGHT_RATIO)
+            .round()
+            .clamp(FLOATING_V_BASE_MIN_HEIGHT, FLOATING_V_BASE_MAX_HEIGHT);
+        let ideal_cover_side = (base_h - FLOATING_V_NON_COVER_HEIGHT).max(0.0);
+        let target_w = (ideal_cover_side + FLOATING_V_OUTER_PADDING_H)
+            .clamp(FLOATING_V_PREF_MIN_WIDTH, FLOATING_V_PREF_MAX_WIDTH)
+            .clamp(min_w, max_w);
+        let actual_cover_w = (target_w - FLOATING_V_OUTER_PADDING_H).max(0.0);
+        let target_h = ((actual_cover_w / aspect).round() + FLOATING_V_NON_COVER_HEIGHT)
+            .clamp(FLOATING_V_PREF_MIN_HEIGHT, FLOATING_V_PREF_MAX_HEIGHT)
+            .clamp(min_h, max_h);
         (target_w, target_h)
     }
 }
 
+fn push_floating_winit_geometry(
+    floating: &FloatingPlayerWindow,
+    compact_horizontal: bool,
+    max_w: f32,
+    max_h: f32,
+    target_w: f32,
+    target_h: f32,
+) {
+    use slint::winit_030::{WinitWindowAccessor, winit};
+
+    let (min_w, min_h) = floating_min_size(compact_horizontal);
+    let window = floating.window();
+    window.with_winit_window(|win| {
+        win.set_min_inner_size(Some(winit::dpi::LogicalSize::new(
+            f64::from(min_w),
+            f64::from(min_h),
+        )));
+        win.set_max_inner_size(Some(winit::dpi::LogicalSize::new(
+            f64::from(max_w),
+            f64::from(max_h),
+        )));
+        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+            f64::from(target_w),
+            f64::from(target_h),
+        ));
+    });
+    window.set_size(slint::LogicalSize::new(target_w, target_h));
+}
+
+fn apply_floating_window_geometry(
+    floating: &FloatingPlayerWindow,
+    compact_horizontal: bool,
+    phys_w: u32,
+    phys_h: u32,
+    scale_factor: f32,
+    cover_aspect: f32,
+) {
+    let (max_w, max_h) =
+        compute_floating_max_logical_size(phys_w, phys_h, scale_factor, compact_horizontal);
+    let (target_w, target_h) = compute_floating_target_logical_size(
+        phys_w,
+        phys_h,
+        scale_factor,
+        compact_horizontal,
+        cover_aspect,
+    );
+
+    floating.set_compact_horizontal(compact_horizontal);
+    floating.set_max_window_width(max_w);
+    floating.set_max_window_height(max_h);
+    push_floating_winit_geometry(
+        floating,
+        compact_horizontal,
+        max_w,
+        max_h,
+        target_w,
+        target_h,
+    );
+
+    // Reconfirmar tras el commit asíncrono de Wayland/Mutter sin pisar un cambio rápido.
+    let floating_weak = floating.as_weak();
+    Timer::single_shot(Duration::from_millis(35), move || {
+        if let Some(floating) = floating_weak.upgrade()
+            && floating.get_compact_horizontal() == compact_horizontal
+        {
+            push_floating_winit_geometry(
+                &floating,
+                compact_horizontal,
+                max_w,
+                max_h,
+                target_w,
+                target_h,
+            );
+        }
+    });
+}
+
+fn detect_monitor_metrics_via_winit(window: &slint::Window) -> Option<(u32, u32, f32)> {
+    use slint::winit_030::WinitWindowAccessor;
+
+    window.with_winit_window(|win| {
+        let monitor = win
+            .current_monitor()
+            .or_else(|| win.primary_monitor())
+            .or_else(|| win.available_monitors().next())?;
+        let size = monitor.size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let sf = sanitize_scale_factor(monitor.scale_factor() as f32);
+        Some((size.width, size.height, sf))
+    })?
+}
+
+fn detect_monitor_metrics(window: &slint::Window) -> (u32, u32, f32) {
+    if let Some(metrics) = detect_monitor_metrics_via_winit(window) {
+        return metrics;
+    }
+    let sf = sanitize_scale_factor(window.scale_factor());
+    let (w, h) = detect_monitor_physical_size(window);
+    (w, h, sf)
+}
+
 #[cfg(target_os = "windows")]
-fn detect_monitor_physical_size(ui: &AppWindow) -> (u32, u32) {
+fn detect_monitor_physical_size(window: &slint::Window) -> (u32, u32) {
     use std::ffi::c_void;
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -142,7 +332,7 @@ fn detect_monitor_physical_size(ui: &AppWindow) -> (u32, u32) {
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
-    let handle = ui.window().window_handle();
+    let handle = window.window_handle();
     if let Ok(raw) = handle.window_handle()
         && let RawWindowHandle::Win32(win32) = raw.as_raw()
     {
@@ -176,7 +366,7 @@ fn detect_monitor_physical_size(ui: &AppWindow) -> (u32, u32) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn detect_monitor_physical_size(_ui: &AppWindow) -> (u32, u32) {
+fn detect_monitor_physical_size(_window: &slint::Window) -> (u32, u32) {
     (1920, 1080)
 }
 
@@ -263,6 +453,7 @@ struct AppState {
     floating_player: Option<FloatingPlayerWindow>,
     floating_player_open: bool,
     floating_compact_horizontal: bool,
+    floating_cover_aspect: f32,
     watcher: Option<LibraryWatcher>,
     session_saver: SessionSaver,
     library_worker: LibraryWorker,
@@ -385,19 +576,25 @@ impl AppState {
         }
     }
 
-    fn sync_floating_player_from_ui(&self, ui: &AppWindow) {
+    fn sync_floating_player_from_ui(&mut self, ui: &AppWindow) {
         if !self.floating_player_open {
             return;
         }
-        let Some(floating) = &self.floating_player else {
-            return;
-        };
         let has_hi_res = ui.get_has_hi_res_cover();
         let has_cover = has_hi_res || ui.get_has_current_cover();
         let cover = if has_hi_res {
             ui.get_hi_res_cover()
         } else {
             ui.get_current_cover()
+        };
+        let new_aspect = cover_aspect_from_image(has_cover, &cover);
+        let aspect_changed = (new_aspect - self.floating_cover_aspect).abs() > 0.02;
+        if aspect_changed {
+            self.floating_cover_aspect = new_aspect;
+        }
+
+        let Some(floating) = &self.floating_player else {
+            return;
         };
         floating.set_current_title(ui.get_current_title());
         floating.set_current_artist(ui.get_current_artist());
@@ -408,6 +605,12 @@ impl AppState {
         floating.set_elapsed_text(ui.get_elapsed_text());
         floating.set_duration_text(ui.get_duration_text());
         floating.set_compact_horizontal(self.floating_compact_horizontal);
+        floating.set_marquee_active(true);
+
+        if aspect_changed && !self.floating_compact_horizontal {
+            let (phys_w, phys_h, sf) = detect_monitor_metrics(floating.window());
+            apply_floating_window_geometry(floating, false, phys_w, phys_h, sf, new_aspect);
+        }
     }
 
     fn ensure_os_media(&mut self, ui: &AppWindow, playback_state: PlaybackState, pos_ms: u64) {
@@ -487,6 +690,7 @@ impl AppState {
 
     fn shutdown(&mut self) {
         if let Some(floating) = self.floating_player.take() {
+            floating.set_marquee_active(false);
             let _ = floating.hide();
         }
         self.floating_player_open = false;
@@ -1422,7 +1626,7 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let state = state.borrow();
+            let mut state = state.borrow_mut();
             for result in thumb_rx.try_iter() {
                 match result {
                     ThumbResult::Ready(decoded) => {
@@ -1705,22 +1909,22 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     let Some(ui) = layout_ui.upgrade() else {
                         return;
                     };
-                    let (phys_w, phys_h) = detect_monitor_physical_size(&ui);
-                    let sf = ui.window().scale_factor();
                     let mut st = layout_state.borrow_mut();
                     let next = !st.floating_compact_horizontal;
                     st.floating_compact_horizontal = next;
-                    let (max_w, max_h) =
-                        compute_floating_max_logical_size(phys_w, phys_h, sf, next);
-                    let (target_w, target_h) =
-                        compute_floating_target_logical_size(max_w, max_h, next);
+                    let cover_aspect = st.floating_cover_aspect;
                     if let Some(floating) = &st.floating_player {
-                        floating.set_compact_horizontal(next);
-                        floating.set_max_window_width(max_w);
-                        floating.set_max_window_height(max_h);
-                        floating
-                            .window()
-                            .set_size(slint::LogicalSize::new(target_w, target_h));
+                        let (phys_w, phys_h, sf) = detect_monitor_metrics(floating.window());
+                        apply_floating_window_geometry(
+                            floating,
+                            next,
+                            phys_w,
+                            phys_h,
+                            sf,
+                            cover_aspect,
+                        );
+                    } else {
+                        let _ = ui;
                     }
                 });
                 let close_ui = ui_weak.clone();
@@ -1744,30 +1948,19 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                 state.borrow_mut().floating_player = Some(floating);
             }
 
-            let (phys_w, phys_h) = detect_monitor_physical_size(&ui);
+            let (phys_w, phys_h, sf) = detect_monitor_metrics(ui.window());
             let mut st = state.borrow_mut();
             let compact = st.floating_compact_horizontal;
-            let (max_w, max_h) = compute_floating_max_logical_size(
-                phys_w,
-                phys_h,
-                ui.window().scale_factor(),
-                compact,
-            );
-            let (target_w, target_h) = compute_floating_target_logical_size(max_w, max_h, compact);
-
             st.floating_player_open = true;
             ui.set_floating_player_open(true);
             let palette = st.current_palette();
+            st.sync_floating_player_from_ui(&ui);
+            let cover_aspect = st.floating_cover_aspect;
             if let Some(floating) = &st.floating_player {
-                floating.set_compact_horizontal(compact);
-                floating.set_max_window_width(max_w);
-                floating.set_max_window_height(max_h);
-                floating
-                    .window()
-                    .set_size(slint::LogicalSize::new(target_w, target_h));
+                apply_floating_window_geometry(floating, compact, phys_w, phys_h, sf, cover_aspect);
+                floating.set_marquee_active(true);
                 apply_palette_to_floating(floating, &palette);
             }
-            st.sync_floating_player_from_ui(&ui);
             let shown = match &st.floating_player {
                 Some(floating) => floating.show(),
                 None => return,
@@ -1783,6 +1976,9 @@ fn wire_callbacks(ui: &AppWindow, ctx: AppContext) {
                     warn!(%err, "No se pudo mostrar el reproductor flotante");
                     st.floating_player_open = false;
                     ui.set_floating_player_open(false);
+                    if let Some(floating) = &st.floating_player {
+                        floating.set_marquee_active(false);
+                    }
                 }
             }
         });
@@ -3330,6 +3526,9 @@ fn main() -> Result<()> {
             return Err(err);
         }
     };
+    if let Err(err) = slint::set_xdg_app_id(APP_XDG_ID) {
+        warn!(%err, app_id = APP_XDG_ID, "No se pudo establecer el XDG App ID de Slint");
+    }
     UI_WEAK_FOR_ENGINE.with(|slot| {
         *slot.borrow_mut() = Some(ui.as_weak());
     });
@@ -3493,6 +3692,7 @@ fn main() -> Result<()> {
         floating_player: None,
         floating_player_open: false,
         floating_compact_horizontal: false,
+        floating_cover_aspect: 1.0,
         watcher,
         session_saver,
         library_worker,
@@ -3576,6 +3776,7 @@ fn main() -> Result<()> {
         let mut st = close_state.borrow_mut();
         st.floating_player_open = false;
         if let Some(floating) = &st.floating_player {
+            floating.set_marquee_active(false);
             let _ = floating.hide();
         }
         CloseRequestResponse::HideWindow
@@ -3595,6 +3796,7 @@ fn main() -> Result<()> {
     engine.shutdown();
     drop(ui);
     drop(state);
+    drop(engine);
 
     if bridge_handle.join().is_err() {
         warn!("El hilo puente 'resona-ui-bridge' terminó con pánico");
@@ -3694,50 +3896,200 @@ mod auto_advance_tests {
     }
 
     #[test]
-    fn compute_floating_max_logical_size_clamps_to_20_percent_and_minimum() {
-        assert_eq!(
-            compute_floating_max_logical_size(1920, 1080, 1.0, false),
-            (384.0, 216.0)
-        );
-        assert_eq!(
-            compute_floating_max_logical_size(1920, 1080, 1.25, false),
-            (307.0, 173.0)
-        );
-        assert_eq!(
-            compute_floating_max_logical_size(2560, 1440, 1.5, false),
-            (341.0, 192.0)
-        );
-        assert_eq!(
-            compute_floating_max_logical_size(400, 400, 1.0, false),
-            (FLOATING_V_MIN_WIDTH, FLOATING_V_MIN_HEIGHT)
-        );
-        assert_eq!(
-            compute_floating_max_logical_size(400, 200, 1.0, true),
-            (FLOATING_H_MIN_WIDTH, FLOATING_H_MIN_HEIGHT)
-        );
-        assert_eq!(
-            compute_floating_max_logical_size(1920, 1080, 0.0, false),
-            (384.0, 216.0)
-        );
-        assert_eq!(
-            compute_floating_target_logical_size(384.0, 216.0, false),
-            (140.0, 216.0)
-        );
-        assert_eq!(
-            compute_floating_target_logical_size(512.0, 288.0, false),
-            (164.0, 240.0)
-        );
-        assert_eq!(
-            compute_floating_target_logical_size(307.0, 173.0, false),
-            (FLOATING_V_MIN_WIDTH, 173.0)
-        );
-        assert_eq!(
-            compute_floating_target_logical_size(384.0, 216.0, true),
-            (FLOATING_H_PREF_WIDTH, FLOATING_H_PREF_HEIGHT)
-        );
-        assert_eq!(
-            compute_floating_target_logical_size(280.0, 110.0, true),
-            (280.0, 110.0)
-        );
+    fn compute_floating_sizes_adapt_across_resolutions_and_respect_safe_bounds() {
+        struct SizeCase {
+            phys_w: u32,
+            phys_h: u32,
+            sf: f32,
+            compact: bool,
+            aspect: f32,
+            expected_max: (f32, f32),
+            expected_target: (f32, f32),
+        }
+
+        let cases = [
+            SizeCase {
+                phys_w: 1366,
+                phys_h: 768,
+                sf: 1.0,
+                compact: false,
+                aspect: 1.0,
+                expected_max: (320.0, 269.0),
+                expected_target: (188.0, 264.0),
+            },
+            SizeCase {
+                phys_w: 1366,
+                phys_h: 768,
+                sf: 1.0,
+                compact: true,
+                aspect: 1.0,
+                expected_max: (460.0, 154.0),
+                expected_target: (310.0, 116.0),
+            },
+            SizeCase {
+                phys_w: 1920,
+                phys_h: 1080,
+                sf: 1.0,
+                compact: false,
+                aspect: 1.0,
+                expected_max: (320.0, 378.0),
+                expected_target: (188.0, 264.0),
+            },
+            SizeCase {
+                phys_w: 1920,
+                phys_h: 1080,
+                sf: 1.0,
+                compact: true,
+                aspect: 1.0,
+                expected_max: (460.0, 180.0),
+                expected_target: (310.0, 116.0),
+            },
+            SizeCase {
+                phys_w: 1920,
+                phys_h: 1080,
+                sf: 1.25,
+                compact: false,
+                aspect: 1.0,
+                expected_max: (320.0, 302.0),
+                expected_target: (188.0, 264.0),
+            },
+            SizeCase {
+                phys_w: 1920,
+                phys_h: 1080,
+                sf: 1.25,
+                compact: true,
+                aspect: 1.0,
+                expected_max: (460.0, 173.0),
+                expected_target: (310.0, 116.0),
+            },
+            SizeCase {
+                phys_w: 2558,
+                phys_h: 1280,
+                sf: 1.0,
+                compact: false,
+                aspect: 1.0,
+                expected_max: (320.0, 380.0),
+                expected_target: (188.0, 264.0),
+            },
+            SizeCase {
+                phys_w: 2558,
+                phys_h: 1280,
+                sf: 1.0,
+                compact: false,
+                aspect: 500.0 / 433.0,
+                expected_max: (320.0, 380.0),
+                expected_target: (188.0, 240.0),
+            },
+            SizeCase {
+                phys_w: 2558,
+                phys_h: 1280,
+                sf: 1.0,
+                compact: false,
+                aspect: 1.777,
+                expected_max: (320.0, 380.0),
+                expected_target: (188.0, 204.0),
+            },
+            SizeCase {
+                phys_w: 2558,
+                phys_h: 1280,
+                sf: 1.0,
+                compact: false,
+                aspect: 0.75,
+                expected_max: (320.0, 380.0),
+                expected_target: (188.0, 296.0),
+            },
+            SizeCase {
+                phys_w: 2558,
+                phys_h: 1280,
+                sf: 1.0,
+                compact: false,
+                aspect: 0.0,
+                expected_max: (320.0, 380.0),
+                expected_target: (188.0, 264.0),
+            },
+            SizeCase {
+                phys_w: 2558,
+                phys_h: 1280,
+                sf: 1.0,
+                compact: false,
+                aspect: f32::NAN,
+                expected_max: (320.0, 380.0),
+                expected_target: (188.0, 264.0),
+            },
+            SizeCase {
+                phys_w: 2558,
+                phys_h: 1280,
+                sf: 1.0,
+                compact: true,
+                aspect: 1.0,
+                expected_max: (460.0, 180.0),
+                expected_target: (360.0, 128.0),
+            },
+            SizeCase {
+                phys_w: 3840,
+                phys_h: 2160,
+                sf: 1.5,
+                compact: false,
+                aspect: 1.0,
+                expected_max: (320.0, 380.0),
+                expected_target: (200.0, 276.0),
+            },
+            SizeCase {
+                phys_w: 3840,
+                phys_h: 2160,
+                sf: 1.5,
+                compact: true,
+                aspect: 1.0,
+                expected_max: (460.0, 180.0),
+                expected_target: (360.0, 128.0),
+            },
+            SizeCase {
+                phys_w: 400,
+                phys_h: 400,
+                sf: 1.0,
+                compact: false,
+                aspect: 1.0,
+                expected_max: (180.0, 200.0),
+                expected_target: (180.0, 200.0),
+            },
+            SizeCase {
+                phys_w: 400,
+                phys_h: 400,
+                sf: 1.0,
+                compact: true,
+                aspect: 1.0,
+                expected_max: (300.0, 114.0),
+                expected_target: (300.0, 114.0),
+            },
+            SizeCase {
+                phys_w: 1920,
+                phys_h: 1080,
+                sf: 0.0,
+                compact: false,
+                aspect: 1.0,
+                expected_max: (320.0, 378.0),
+                expected_target: (188.0, 264.0),
+            },
+        ];
+
+        for c in cases {
+            let max = compute_floating_max_logical_size(c.phys_w, c.phys_h, c.sf, c.compact);
+            let target =
+                compute_floating_target_logical_size(c.phys_w, c.phys_h, c.sf, c.compact, c.aspect);
+            let min = floating_min_size(c.compact);
+
+            assert_eq!(
+                max, c.expected_max,
+                "max mismatch for {}x{}@{} compact={}",
+                c.phys_w, c.phys_h, c.sf, c.compact
+            );
+            assert_eq!(
+                target, c.expected_target,
+                "target mismatch for {}x{}@{} compact={} aspect={}",
+                c.phys_w, c.phys_h, c.sf, c.compact, c.aspect
+            );
+            assert!(min.0 <= target.0 && target.0 <= max.0);
+            assert!(min.1 <= target.1 && target.1 <= max.1);
+        }
     }
 }

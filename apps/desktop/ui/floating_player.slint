@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
+import { MarqueeText } from "components/marquee_text.slint";
 
 // Botón compacto sin tooltip para el reproductor flotante.
 component FloatingIconBtn inherits Rectangle {
@@ -160,8 +161,14 @@ export component FloatingPlayerWindow inherits Window {
     in property <string> elapsed-text: "0:00";
     in property <string> duration-text: "0:00";
     in property <bool> compact-horizontal: false;
-    in property <length> max-window-width: 384px;
-    in property <length> max-window-height: 216px;
+    in property <bool> marquee-active: false;
+    in property <length> max-window-width: 320px;
+    in property <length> max-window-height: 380px;
+
+    private property <float> cover-aspect:
+        (root.has-cover && root.cover.width > 0 && root.cover.height > 0)
+            ? max(0.65, min(1.65, (root.cover.width * 1.0) / (root.cover.height * 1.0)))
+            : 1.0;
 
     callback toggle-play();
     callback previous-track();
@@ -200,10 +207,10 @@ export component FloatingPlayerWindow inherits Window {
     always-on-top: true;
     background: Colors.transparent;
     resize-border-width: 8px;
-    min-width: root.compact-horizontal ? 260px : 140px;
-    min-height: root.compact-horizontal ? 104px : 172px;
-    preferred-width: root.compact-horizontal ? 320px : 140px;
-    preferred-height: root.compact-horizontal ? 124px : 216px;
+    min-width: root.compact-horizontal ? 300px : 180px;
+    min-height: root.compact-horizontal ? 114px : 200px;
+    preferred-width: root.compact-horizontal ? 320px : 188px;
+    preferred-height: root.compact-horizontal ? 116px : 264px;
     max-width: root.max-window-width;
     max-height: root.max-window-height;
     forward-focus: fp-focus;
@@ -254,6 +261,7 @@ export component FloatingPlayerWindow inherits Window {
                 // Bloque 1: Portada (conservando proporción) + controles transparentes en hover
                 Rectangle {
                     vertical-stretch: 1;
+                    min-height: 100px;
                     border-radius: Theme.radius-md;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
@@ -374,6 +382,8 @@ export component FloatingPlayerWindow inherits Window {
 
                 // Bloque 2: Título y artista con blur
                 Rectangle {
+                    vertical-stretch: 0;
+                    height: 40px;
                     border-radius: Theme.radius-md;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
@@ -417,17 +427,18 @@ export component FloatingPlayerWindow inherits Window {
                     VerticalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
-                        padding-top: 5px;
-                        padding-bottom: 5px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
                         spacing: 1px;
+                        alignment: center;
 
-                        Text {
+                        MarqueeText {
+                            width: 100%;
                             text: root.current-title;
-                            color: Theme.text-primary;
+                            text-color: Theme.text-primary;
                             font-size: Theme.font-sm;
                             font-weight: 700;
-                            horizontal-alignment: left;
-                            overflow: elide;
+                            active: root.marquee-active && !root.compact-horizontal;
                         }
 
                         Text {
@@ -442,6 +453,8 @@ export component FloatingPlayerWindow inherits Window {
 
                 // Bloque 3: Solo barra de progreso y tiempos con blur
                 Rectangle {
+                    vertical-stretch: 0;
+                    height: 26px;
                     border-radius: Theme.radius-md;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
@@ -485,8 +498,8 @@ export component FloatingPlayerWindow inherits Window {
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
-                        padding-top: 4px;
-                        padding-bottom: 4px;
+                        padding-top: 3px;
+                        padding-bottom: 3px;
                         spacing: 5px;
 
                         Text {
@@ -530,9 +543,9 @@ export component FloatingPlayerWindow inherits Window {
                     vertical-stretch: 1;
                     spacing: 8px;
 
-                    // Portada cuadrada a la izquierda
+                    // Portada a la izquierda respetando relación de aspecto nativa
                     Rectangle {
-                        width: max(68px, min(self.height, 136px));
+                        width: max(56px, min(self.height * root.cover-aspect, parent.width * 0.42));
                         border-radius: Theme.radius-md;
                         border-width: 1px;
                         border-color: Theme.border-subtle;
@@ -604,18 +617,18 @@ export component FloatingPlayerWindow inherits Window {
                             }
 
                             VerticalLayout {
-                                padding-left: 12px;
-                                padding-right: 12px;
+                                padding-left: 10px;
+                                padding-right: 54px;
                                 alignment: center;
                                 spacing: 1px;
 
-                                Text {
+                                MarqueeText {
+                                    width: 100%;
                                     text: root.current-title;
-                                    color: Theme.text-primary;
-                                    font-size: Theme.font-md;
+                                    text-color: Theme.text-primary;
+                                    font-size: Theme.font-sm;
                                     font-weight: 700;
-                                    horizontal-alignment: left;
-                                    overflow: elide;
+                                    active: root.marquee-active && root.compact-horizontal;
                                 }
 
                                 Text {
@@ -630,7 +643,7 @@ export component FloatingPlayerWindow inherits Window {
 
                         // Cápsula inferior con tiempos y controles compactos
                         Rectangle {
-                            height: 34px;
+                            height: 32px;
                             border-radius: Theme.radius-md;
                             border-width: 1px;
                             border-color: Theme.border-subtle;
@@ -686,16 +699,16 @@ export component FloatingPlayerWindow inherits Window {
 
                                     h-prev := FloatingIconBtn {
                                         y: (parent.height - self.height) / 2;
-                                        size: 26px;
-                                        icon-size: 14px;
+                                        size: 24px;
+                                        icon-size: 13px;
                                         icon: Icons.skip-back;
                                         clicked => { root.previous-track(); }
                                     }
 
                                     Rectangle {
                                         y: (parent.height - self.height) / 2;
-                                        width: 28px;
-                                        height: 28px;
+                                        width: 26px;
+                                        height: 26px;
                                         border-radius: Theme.radius-pill;
                                         background: h-play-touch.has-hover ? Theme.accent-hover : Theme.accent;
 
@@ -705,8 +718,8 @@ export component FloatingPlayerWindow inherits Window {
                                         }
 
                                         Image {
-                                            width: 13px;
-                                            height: 13px;
+                                            width: 12px;
+                                            height: 12px;
                                             x: (parent.width - self.width) / 2 + (root.is-playing ? 0px : 1px);
                                             y: (parent.height - self.height) / 2;
                                             source: root.is-playing ? Icons.pause : Icons.play;
@@ -727,8 +740,8 @@ export component FloatingPlayerWindow inherits Window {
 
                                     h-next := FloatingIconBtn {
                                         y: (parent.height - self.height) / 2;
-                                        size: 26px;
-                                        icon-size: 14px;
+                                        size: 24px;
+                                        icon-size: 13px;
                                         icon: Icons.skip-forward;
                                         clicked => { root.next-track(); }
                                     }
