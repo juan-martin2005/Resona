@@ -34,7 +34,7 @@ rfd = "0.18.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-all"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
-slint = { version = "1.19.1", features = ["raw-window-handle-06"] }
+slint = { version = "1.19.1", features = ["raw-window-handle-06", "unstable-winit-030"] }
 slint-build = "1.19.1"
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 sys-locale = "0.3.2"
