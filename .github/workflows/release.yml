@@ -192,11 +192,13 @@ jobs:
           mkdir -p dist
 
           # 1. Portable tar.gz
+          desktop-file-validate packaging/linux/resona.desktop
           STAGE_TAR="stage_tar/resona-${TAG}-linux-x86_64"
           mkdir -p "$STAGE_TAR"
           cp target/release/resona "$STAGE_TAR/"
           cp packaging/linux/resona.desktop "$STAGE_TAR/"
           cp apps/desktop/assets/icons/icon-256.png "$STAGE_TAR/resona.png"
+          cp apps/desktop/assets/logo.svg "$STAGE_TAR/resona.svg"
           cp README.md LICENSE "$STAGE_TAR/"
           tar -czf "dist/resona-${TAG}-linux-x86_64.tar.gz" -C stage_tar "resona-${TAG}-linux-x86_64"
 
@@ -206,11 +208,13 @@ jobs:
                    "$PKG_DIR/usr/bin" \
                    "$PKG_DIR/usr/share/applications" \
                    "$PKG_DIR/usr/share/icons/hicolor/256x256/apps" \
+                   "$PKG_DIR/usr/share/icons/hicolor/scalable/apps" \
                    "$PKG_DIR/usr/share/doc/resona"
           cp target/release/resona "$PKG_DIR/usr/bin/resona"
           chmod 755 "$PKG_DIR/usr/bin/resona"
           cp packaging/linux/resona.desktop "$PKG_DIR/usr/share/applications/resona.desktop"
           cp apps/desktop/assets/icons/icon-256.png "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/resona.png"
+          cp apps/desktop/assets/logo.svg "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/resona.svg"
           cp LICENSE "$PKG_DIR/usr/share/doc/resona/copyright"
           cat > "$PKG_DIR/DEBIAN/control" <<EOF
           Package: resona
@@ -222,6 +226,18 @@ jobs:
           Maintainer: Resona Contributors <https://github.com/juan-martin2005/Resona>
           Description: Native cross-platform music player written in Rust and Slint
           EOF
+          cat > "$PKG_DIR/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+              gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+              update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
+          EOF
+          cp "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/postrm"
+          chmod 755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/postrm"
           dpkg-deb --build --root-owner-group "$PKG_DIR" "dist/resona-${TAG}-linux-x86_64.deb"
 
           # 3. AppImage
