@@ -70,8 +70,8 @@ Los instaladores y paquetes multiplataforma se compilan automáticamente mediant
 Para publicar una nueva beta desde la rama principal:
 
 ```bash
-git tag v0.2.0-beta
-git push origin v0.2.0-beta
+git tag v0.2.0-beta.1
+git push origin v0.2.0-beta.1
 ```
 
 Los tags con sufijo (`-beta`, `-alpha`, `-rc`) se marcan automáticamente como **Pre-release** en GitHub Releases.
