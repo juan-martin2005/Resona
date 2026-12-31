@@ -56,6 +56,7 @@ impl Drop for FinishSignalGuard {
 
 struct EngineWorker {
     cmd_tx: Sender<PlayerCommand>,
+    event_tx: Option<Sender<PlayerEvent>>,
     worker: Option<JoinHandle<()>>,
     finished: WorkerFinishedSignal,
     is_shutdown: bool,
@@ -67,7 +68,6 @@ struct EngineWorker {
 /// fuera de este crate.
 pub struct RodioAudioEngine {
     inner: Mutex<EngineWorker>,
-    event_tx: Sender<PlayerEvent>,
     state: Arc<AtomicU8>,
 }
 
@@ -100,11 +100,11 @@ impl RodioAudioEngine {
             Self {
                 inner: Mutex::new(EngineWorker {
                     cmd_tx,
+                    event_tx: Some(event_tx),
                     worker: Some(handle),
                     finished,
                     is_shutdown: false,
                 }),
-                event_tx,
                 state: shared_state,
             },
             event_rx,
@@ -136,11 +136,11 @@ impl RodioAudioEngine {
             Self {
                 inner: Mutex::new(EngineWorker {
                     cmd_tx,
+                    event_tx: Some(event_tx),
                     worker: Some(handle),
                     finished,
                     is_shutdown: false,
                 }),
-                event_tx,
                 state: shared_state,
             },
             event_rx,
@@ -156,11 +156,15 @@ impl RodioAudioEngine {
         if guard.is_shutdown {
             return Err(AudioEngineError::ChannelClosed);
         }
+        let event_tx = guard
+            .event_tx
+            .as_ref()
+            .ok_or(AudioEngineError::ChannelClosed)?
+            .clone();
         if let Some(handle) = guard.worker.take() {
             let _ = handle.join();
         }
-        let (cmd_tx, handle, finished) =
-            Self::spawn_worker(self.event_tx.clone(), Arc::clone(&self.state))?;
+        let (cmd_tx, handle, finished) = Self::spawn_worker(event_tx, Arc::clone(&self.state))?;
         guard.cmd_tx = cmd_tx;
         guard.worker = Some(handle);
         guard.finished = finished;
@@ -175,6 +179,8 @@ impl RodioAudioEngine {
             };
             guard.is_shutdown = true;
             let _ = guard.cmd_tx.send(PlayerCommand::Shutdown);
+            // Soltar `event_tx` cierra `event_rx` aunque el handle siga vivo en `main`.
+            guard.event_tx.take();
             (guard.worker.take(), Arc::clone(&guard.finished))
         };
         let Some(handle) = handle else {
@@ -1548,5 +1554,127 @@ mod tests {
         let res = RodioBackend::decode_for_test(&garbage, Arc::new(Mutex::new(None)));
         let _ = fs::remove_file(&garbage);
         assert!(matches!(res, Err(AudioEngineError::Decode { .. })));
+    }
+
+    #[test]
+    fn stream_error_tracker_ignores_transient_errors_and_flags_fatal_or_bursts() {
+        use crate::backend::{StreamErrorAction, StreamErrorTracker};
+        use rodio::CpalErrorKind;
+
+        let t0 = Instant::now();
+
+        let mut tracker = StreamErrorTracker::default();
+        assert_eq!(
+            tracker.on_error(CpalErrorKind::Xrun, t0),
+            StreamErrorAction::LogWarn
+        );
+        assert_eq!(
+            tracker.on_error(CpalErrorKind::Xrun, t0 + Duration::from_millis(100)),
+            StreamErrorAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_error(CpalErrorKind::Xrun, t0 + Duration::from_millis(600)),
+            StreamErrorAction::LogWarn
+        );
+
+        assert_eq!(
+            tracker.on_error(CpalErrorKind::DeviceChanged, t0),
+            StreamErrorAction::LogInfo
+        );
+        assert_eq!(
+            tracker.on_error(
+                CpalErrorKind::DeviceChanged,
+                t0 + Duration::from_millis(100)
+            ),
+            StreamErrorAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_error(
+                CpalErrorKind::DeviceChanged,
+                t0 + Duration::from_millis(600)
+            ),
+            StreamErrorAction::LogInfo
+        );
+
+        assert_eq!(
+            tracker.on_error(CpalErrorKind::RealtimeDenied, t0),
+            StreamErrorAction::LogDebug
+        );
+        assert_eq!(
+            tracker.on_error(CpalErrorKind::RealtimeDenied, t0 + Duration::from_secs(5)),
+            StreamErrorAction::Ignore
+        );
+
+        // Cada error fatal dispara una única vez y activa el latch silencioso.
+        for fatal in [
+            CpalErrorKind::DeviceNotAvailable,
+            CpalErrorKind::StreamInvalidated,
+            CpalErrorKind::HostUnavailable,
+            CpalErrorKind::PermissionDenied,
+        ] {
+            let mut f = StreamErrorTracker::default();
+            assert_eq!(f.on_error(fatal, t0), StreamErrorAction::MarkOutputLost);
+            assert_eq!(
+                f.on_error(fatal, t0 + Duration::from_secs(10)),
+                StreamErrorAction::Ignore
+            );
+            assert_eq!(
+                f.on_error(CpalErrorKind::BackendError, t0 + Duration::from_secs(10)),
+                StreamErrorAction::Ignore
+            );
+        }
+
+        // Errores espaciados >= 1.1 s reinician la ventana sin marcar pérdida.
+        let mut spaced = StreamErrorTracker::default();
+        for i in 0..40u64 {
+            let action = spaced.on_error(
+                CpalErrorKind::BackendError,
+                t0 + Duration::from_millis(i * 1_100),
+            );
+            assert_eq!(action, StreamErrorAction::LogWarn);
+        }
+
+        // Ráfaga de 31 no marca pérdida; el 32 dentro de < 1 s sí dispara MarkOutputLost.
+        let mut burst = StreamErrorTracker::default();
+        for i in 0..31u64 {
+            let action = burst.on_error(
+                CpalErrorKind::BackendError,
+                t0 + Duration::from_millis(i * 10),
+            );
+            assert_ne!(action, StreamErrorAction::MarkOutputLost);
+        }
+        assert_eq!(
+            burst.on_error(CpalErrorKind::BackendError, t0 + Duration::from_millis(400)),
+            StreamErrorAction::MarkOutputLost
+        );
+        assert_eq!(
+            burst.on_error(CpalErrorKind::BackendError, t0 + Duration::from_millis(410)),
+            StreamErrorAction::Ignore
+        );
+    }
+
+    #[test]
+    fn shutdown_closes_event_channel_even_while_engine_handle_is_alive() {
+        let (engine, event_rx) =
+            RodioAudioEngine::spawn_headless().expect("spawn headless audio engine");
+        engine.shutdown();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut disconnected = false;
+        while Instant::now() < deadline {
+            match event_rx.recv_timeout(Duration::from_millis(200)) {
+                Err(RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        assert!(
+            disconnected,
+            "event_rx must disconnect after shutdown even while engine handle stays alive"
+        );
+        drop(engine);
     }
 }

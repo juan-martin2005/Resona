@@ -6,18 +6,143 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, bounded};
 use rodio::Source;
 use rodio::source::SeekError;
-use tracing::{error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::AudioEngineError;
 use crate::opus_source::OggOpusSource;
 use crate::sanitize::{OffsetReader, prepare_safe_reader};
 
 const DEFAULT_SEEK_TIMEOUT: Duration = Duration::from_secs(2);
+const BACKEND_ERROR_WINDOW: Duration = Duration::from_secs(1);
+const BACKEND_ERROR_BURST_THRESHOLD: u32 = 32;
+const ERROR_LOG_THROTTLE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamErrorAction {
+    Ignore,
+    LogDebug,
+    LogInfo,
+    LogWarn,
+    MarkOutputLost,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StreamErrorTracker {
+    output_lost_reported: bool,
+    logged_realtime_denied: bool,
+    last_warn_log: Option<Instant>,
+    last_info_log: Option<Instant>,
+    backend_window_start: Option<Instant>,
+    backend_error_count: u32,
+}
+
+impl StreamErrorTracker {
+    fn should_log(last: &mut Option<Instant>, now: Instant) -> bool {
+        if last.is_none_or(|prev| now.saturating_duration_since(prev) >= ERROR_LOG_THROTTLE) {
+            *last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn on_error(
+        &mut self,
+        kind: rodio::CpalErrorKind,
+        now: Instant,
+    ) -> StreamErrorAction {
+        if self.output_lost_reported {
+            return StreamErrorAction::Ignore;
+        }
+
+        match kind {
+            rodio::CpalErrorKind::DeviceNotAvailable
+            | rodio::CpalErrorKind::StreamInvalidated
+            | rodio::CpalErrorKind::HostUnavailable
+            | rodio::CpalErrorKind::PermissionDenied => {
+                self.output_lost_reported = true;
+                StreamErrorAction::MarkOutputLost
+            }
+            rodio::CpalErrorKind::Xrun => {
+                if Self::should_log(&mut self.last_warn_log, now) {
+                    StreamErrorAction::LogWarn
+                } else {
+                    StreamErrorAction::Ignore
+                }
+            }
+            rodio::CpalErrorKind::DeviceChanged => {
+                if Self::should_log(&mut self.last_info_log, now) {
+                    StreamErrorAction::LogInfo
+                } else {
+                    StreamErrorAction::Ignore
+                }
+            }
+            rodio::CpalErrorKind::RealtimeDenied => {
+                if self.logged_realtime_denied {
+                    StreamErrorAction::Ignore
+                } else {
+                    self.logged_realtime_denied = true;
+                    StreamErrorAction::LogDebug
+                }
+            }
+            _ => {
+                let reset = self.backend_window_start.is_none_or(|start| {
+                    now.saturating_duration_since(start) >= BACKEND_ERROR_WINDOW
+                });
+                if reset {
+                    self.backend_window_start = Some(now);
+                    self.backend_error_count = 1;
+                } else {
+                    self.backend_error_count = self.backend_error_count.saturating_add(1);
+                }
+
+                if self.backend_error_count >= BACKEND_ERROR_BURST_THRESHOLD {
+                    self.output_lost_reported = true;
+                    StreamErrorAction::MarkOutputLost
+                } else if Self::should_log(&mut self.last_warn_log, now) {
+                    StreamErrorAction::LogWarn
+                } else {
+                    StreamErrorAction::Ignore
+                }
+            }
+        }
+    }
+}
+
+fn make_stream_error_callback(
+    lost_flag: Arc<AtomicBool>,
+) -> impl FnMut(rodio::CpalError) + Send + Clone + 'static {
+    let tracker = Arc::new(Mutex::new(StreamErrorTracker::default()));
+    move |err| {
+        let now = Instant::now();
+        let action = match tracker.lock() {
+            Ok(mut guard) => guard.on_error(err.kind(), now),
+            Err(_) => StreamErrorAction::MarkOutputLost,
+        };
+
+        match action {
+            StreamErrorAction::Ignore => {}
+            StreamErrorAction::LogDebug => {
+                debug!(%err, kind = ?err.kind(), "Aviso de programación en tiempo real del stream");
+            }
+            StreamErrorAction::LogInfo => {
+                info!(%err, kind = ?err.kind(), "Cambio transitorio en el dispositivo de salida");
+            }
+            StreamErrorAction::LogWarn => {
+                warn!(%err, kind = ?err.kind(), "Error transitorio en el dispositivo de salida");
+            }
+            StreamErrorAction::MarkOutputLost => {
+                error!(%err, kind = ?err.kind(), "Se perdió el dispositivo de salida de audio");
+                lost_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
 
 pub(crate) fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(msg) = payload.downcast_ref::<&'static str>() {
@@ -351,25 +476,66 @@ impl RodioBackend {
         }
 
         if self.sink.is_none() {
-            let lost_flag = Arc::clone(&self.output_lost);
-            let mut sink = rodio::DeviceSinkBuilder::from_default_device()
-                .and_then(|builder| {
-                    builder
-                        .with_error_callback(move |err| {
-                            error!(%err, "Error en el dispositivo de salida de audio");
-                            lost_flag.store(true, Ordering::Release);
-                        })
-                        .open_sink_or_fallback()
-                })
-                .or_else(|_| rodio::DeviceSinkBuilder::open_default_sink())
-                .map_err(|err| AudioEngineError::DeviceInit(err.to_string()))?;
+            let mut sink = self.open_device_sink()?;
             sink.log_on_drop(false);
+            info!(config = ?sink.config(), "Dispositivo de salida de audio inicializado");
             self.sink = Some(sink);
         }
 
         self.sink.as_ref().ok_or_else(|| {
             AudioEngineError::DeviceInit("Dispositivo de salida no disponible".into())
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_device_sink(&self) -> Result<rodio::MixerDeviceSink, AudioEngineError> {
+        let lost_flag = Arc::clone(&self.output_lost);
+        let attempt_fixed = rodio::DeviceSinkBuilder::from_default_device().and_then(|builder| {
+            builder
+                .with_buffer_size(rodio::cpal::BufferSize::Fixed(4096))
+                .with_error_callback(make_stream_error_callback(Arc::clone(&lost_flag)))
+                .open_sink_or_fallback()
+        });
+        if let Ok(sink) = attempt_fixed {
+            return Ok(sink);
+        }
+
+        let attempt_default_buf =
+            rodio::DeviceSinkBuilder::from_default_device().and_then(|builder| {
+                builder
+                    .with_buffer_size(rodio::cpal::BufferSize::Default)
+                    .with_error_callback(make_stream_error_callback(Arc::clone(&lost_flag)))
+                    .open_sink_or_fallback()
+            });
+        if let Ok(sink) = attempt_default_buf {
+            return Ok(sink);
+        }
+
+        let attempt_plain_cb =
+            rodio::DeviceSinkBuilder::from_default_device().and_then(|builder| {
+                builder
+                    .with_error_callback(make_stream_error_callback(lost_flag))
+                    .open_sink_or_fallback()
+            });
+        if let Ok(sink) = attempt_plain_cb {
+            return Ok(sink);
+        }
+
+        rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|err| AudioEngineError::DeviceInit(err.to_string()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_device_sink(&self) -> Result<rodio::MixerDeviceSink, AudioEngineError> {
+        let lost_flag = Arc::clone(&self.output_lost);
+        rodio::DeviceSinkBuilder::from_default_device()
+            .and_then(|builder| {
+                builder
+                    .with_error_callback(make_stream_error_callback(lost_flag))
+                    .open_sink_or_fallback()
+            })
+            .or_else(|_| rodio::DeviceSinkBuilder::open_default_sink())
+            .map_err(|err| AudioEngineError::DeviceInit(err.to_string()))
     }
 
     #[cfg(test)]
